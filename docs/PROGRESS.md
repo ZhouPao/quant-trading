@@ -3795,6 +3795,57 @@ M2-14（订单流足迹图）的第一批：建立全新的「市场逐笔成交
 
 ---
 
+### 8.119 M2-14 批4 后端接口（2026-11-06）
+
+批4：`GET /api/footprint` + service 接线 + `web/src/api.ts` 同步（硬规则 #6）。
+
+**新增 / 改动**
+- `dashboard/service.py`：`DashboardService.__init__` 新增 `self._trades = TradeStorage(data_dir)`；新增 `async def footprint(inst, bar, num_levels=20, limit=300)` —— `load_bars` + `TradeStorage.load_trades` + `aggregate_footprint`，逐源 `degraded`，`bar` 非法返回 `degraded:["bar"]` 空数组；响应含 `available_bars/num_levels/bars[]`（每 bar 带 POC/imbalance/cum_delta/levels）
+- `dashboard/app.py`：注册 `@app.get("/api/footprint")`（num_levels 4~50、limit 20~1000），登记到 `/api` 索引与文档注释
+- `web/src/api.ts`（硬规则 #6）：新增 `FootprintResponse` / `FootprintLevel` / `FootprintBar` 类型 + `fetchFootprint(signal, bar, numLevels=20)`
+
+**测试** `tests/test_dashboard.py::TestFootprint`：聚合分档/POC/imbalance/cum_delta 跨 bar 累加/空 bar/非法 bar 共 4 passed；TestClient 端点 smoke（200 + 形状 + `bar` 非法 → `degraded:["bar"]`）。`ruff` 全过；`tsc` + `vite build` 全过。
+
+**下一步**：批5 前端 K线/足迹开关 + ATAS 风格 SVG 渲染。
+
+---
+
+### 8.120 M2-14 批5 前端渲染（2026-11-06）
+
+批5：`ChartPanel` 新增「K线 / 足迹图」分段开关（同一时间轴，足迹图仅该视图轮询 `/api/footprint`）+ `FootprintChart` ATAS 风格 SVG 自绘。
+
+**新增** `web/src/chart/FootprintChart.tsx` + `styles.css` 的 `.fp-*` 类：
+- 每根 bar 按价格档竖向排布，顶=高价；每档两列数字：左红主动卖量 / 右绿主动买量（等宽字体）
+- POC 行黄底高亮、失衡档橙框（单档某一侧占比 ≥ 70%）、顶部累计 delta 小条（绿/红按符号）
+- 缩放（10~200 根可见）+ 平移（◀ ▶ / 实时跟随）+ 仅渲染可视区间；hover 档显精确价/买卖量/delta/占比；底部时间轴抽稀标注
+- 空态/降级沿用 `chart-empty` 风格（`quant sync-trades` 提示 + `degraded` 注记）
+
+**改动** `web/src/App.tsx`：`ChartPanel` 增 `view/fpData/fpError` 状态与足迹轮询 effect；K线视图保持 `IndicatorBar` + `CandleChart`，足迹视图切 `FootprintChart`。
+
+**验证**：`tsc --noEmit` 与 `npm run build`（598 modules）全过。
+
+**下一步**：批6 PRD M2-14 + 详设 `docs/design/footprint.md` + 账本同步。
+
+---
+
+### 8.121 M2-14 批6 文档与账本（2026-11-06）
+
+批6：PRD 新增 M2-14 + 新建详设 + 账本完成度同步。
+
+**新增** `docs/design/footprint.md`：数据 schema（Trade/TradeStorage/采集）、聚合算法（bar×自适应分档 → 买卖量/delta/POC/imbalance/cum_delta）、后端接口契约、前端 SVG 渲染方案、验证状态。
+
+**PRD v0.6 修订**（`requirements/2026-10-30-...-v0.6.md`，因原 M2-14 为「持仓量」已落地，足迹图复用 M2-14 编号，持仓量顺延为 **M2-16**）：
+- §4.2.2 存储表新增逐笔成交按日分区路径；§4.2.3 接口表新增 `GET /api/footprint`
+- §4.2.4 新增 M2-14 订单流足迹图（✅）、持仓量改 M2-16（✅，注明顺延）
+- §「不做」移除「逐笔成交（books/trades）」——足迹图已落地逐笔成交（仅聚合用，不重建盘口）
+- MS5 清单中 M2-14→M2-16
+
+**账本同步**（`2026-11-02-feature-inventory-and-completion.md`）：M2 条目 15→16、完成 14→15；合计 154 条 / 147 完成（97.4%）；M2 明细增 M2-14 足迹图、M2-16 持仓量；注记顺延。
+
+**说明**：PRD 原「不做 trades」与足迹图冲突，本次一并纠正；实时 WS 仍受环境代理限制（见 8.116），非代码缺陷。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）

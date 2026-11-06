@@ -206,6 +206,7 @@
 | 资金费率 | `data/funding_rates/{inst_id}.json` | 按 `ts` 去重追加 |
 | 产品配置 | `data/instruments/*.json` | 按 `inst_type` 分文件 |
 | **校验报告** | `data/quality/{inst_id}/{bar_size}.json` | **新增**；覆盖写入最近一次结果，非追加 |
+| **逐笔成交** | `data/trades/{inst_type}/{inst_id}/{YYYY-MM-DD}.parquet` | **新增（M2-14 订单流足迹图）**；按 UTC 日分区（trades 量大），同 `trade_id` 去重，原子写；Decimal 以 string 落盘保精度 |
 | 断点 | `data/.checkpoints/{inst_id}_{bar_size}.json` | 记录 `last_ts` 供断点续传 |
 
 #### 4.2.3 接口
@@ -213,6 +214,7 @@
 | 接口 | 变更 | 说明 |
 |---|---|---|
 | `GET /api/candles` | 不变 | 参数 `inst` / `bar` / `limit` |
+| `GET /api/footprint` | **新增（M2-14）** | 订单流足迹图：参数 `inst` / `bar` / `num_levels`(4~50，默认 20) / `limit`；返回每根 bar 的价格档买卖量、delta、POC、bar 净 delta、累计 delta |
 | `GET /api/quality` | **新增** | 返回最近一次校验报告：缺失段、已修复段、未修复项 |
 | `WSClient` | **内部改动** | 重连退避加 ±20% 抖动（5s→60s），连续失败次数与最后错误时间写 Redis，供 M1-5 展示 |
 | `DataValidator` | **签名扩展** | 返回值由「缺失段列表」改为 `DataQualityReport`；原有调用方写法保持兼容 |
@@ -234,12 +236,13 @@
 | M2-11 | 支撑压力位 | 按摆动点聚类输出支撑/压力档位并叠加到图上；参数与策略 `sr_*` 同口径 | 新增 | ✅ |
 | M2-12 | 周期切换 | 支持 1m/5m/15m/30m/1H/4H/6H/12H/1D 共 9 档 | 新增 | ✅ |
 | M2-13 | 自选与对比 | **本期明确不做**；后端 `DataAligner` 已具备多品种对齐能力，前端同图归一化对比留待后续 | 新增 | 🚫 |
-| M2-14 | 持仓量 | 拉取永续合约持仓量（open interest）历史，供因子与情绪判断。**已实现**：`OpenInterest` 数据模型（inst_id/ts/oi/oi_value）；`OKXClient.get_open_interest()` 调用 `/api/v5/public/open-interest` 端点；`OpenInterestFetcher` 按 ts 去重追加落盘到 `data/open_interest/{inst_id}.json`；CLI 命令 `quant fetch-open-interest --inst BTC-USDT-SWAP` 支持多品种批量拉取；10 个单元测试全部通过 | F1.4（拆分） | ✅ |
+| M2-14 | 订单流足迹图 | K 线页新增「K线/足迹图」切换（同一时间轴，不叠加常驻）。足迹图按价格档展示每根 K 线内主动买/主动卖成交量、delta、POC（最大量档）、bar 净 delta、累计 delta；POC 高亮、失衡档标记。**已实现**：`Trade` 模型 + `TradeStorage`（按日分区 parquet，trade_id 去重）+ `TradeFetcher`（history-trades 回补翻页 + WS 实时缓冲落盘）+ `quant sync-trades`；纯函数 `aggregate_footprint`（bar × 自适应分档）；后端 `GET /api/footprint`；前端 `FootprintChart`（SVG 自绘，缩放/平移仅渲染可视区间）。数据源为逐笔成交（tick），与 K 线 (OHLCV) 不同源 | F1.x（订单流读盘） | ✅ |
 | M2-15 | 数据质量报告 | 把校验结果结构化落 `data/quality/`，看板 `GET /api/quality` 可查看缺失段、已修复、未修复；未修复项产生告警（接 M9-11） | 新增 | ✅ |
+| M2-16 | 持仓量 | 拉取永续合约持仓量（open interest）历史，供因子与情绪判断。**已实现**：`OpenInterest` 数据模型（inst_id/ts/oi/oi_value）；`OKXClient.get_open_interest()` 调用 `/api/v5/public/open-interest` 端点；`OpenInterestFetcher` 按 ts 去重追加落盘到 `data/open_interest/{inst_id}.json`；CLI 命令 `quant fetch-open-interest --inst BTC-USDT-SWAP` 支持多品种批量拉取；10 个单元测试全部通过（原编号 M2-14，2026-11-06 让位于订单流足迹图，顺延为 M2-16） | F1.4（拆分） | ✅ |
 
 **数据流**：`OKX history-candles → CandleFetcher(翻页/断点) → DataValidator(校验+报告) → 缺失段补拉(≤3次) → BarStorage(parquet)`；实时侧 `OKX WS tickers → parse_ticker → LivePriceBook(仅最新)`。
 
-**不做**：盘口深度与逐笔成交（books/trades）、Tick 历史持久化、多品种同图对比（M2-13）、行情落 SQLite、第三方数据源（仅 OKX）。
+**不做**：盘口深度重建（books）、Tick 历史持久化为全量时序库、多品种同图对比（M2-13）、行情落 SQLite、第三方数据源（仅 OKX）。逐笔成交（trades）仅落地供 M2-14 订单流足迹图聚合，不用于盘口重建；实时 WS 仍受环境代理限制（见 PROGRESS 8.116）。
 
 **前置条件**：M2-15 依赖 M2-7 的校验结果结构化；M2-2 的连接状态上报与 M1-5 共用 `quant:heartbeat:{name}` 约定。
 
@@ -946,7 +949,7 @@ quant-trading/
 | MS2（已完成） | M4-1 ~ M4-5、M8-2 ~ M8-6、M7-1 ~ M7-3、M3-1 | 回测引擎 + 样例策略双副本；webhook + Redis + worker；风控规则与持久化 |
 | MS3（已完成） | M8-1、M8-4 ~ M8-6、M8-12、M8-13 | 模拟盘跑通完整链路；执行页与减仓平仓可用 |
 | MS4（进行中） | M9-1 ~ M9-5、M9-7、M9-8、M9-9、M9-11、M9-13、M1-1 ~ M1-7、M1-10、M7-4、M7-5、M7-10、M7-11、M7-15、M7-16、M4-6、M4-7、M4-9 ~ M4-16、M8-14 ~ M8-17、M8-19、M3-9、M3-10、M3-11、M3-12、M2-15 | 监控告警与告警持久化、告警确认与静音、首页总览（含 7 进程健康与事件流）、kill switch 补齐撤单、风险指标、风控参数合并与事件落库、walk-forward 与回测结果落库对比、执行可靠性、策略参数与启停、数据质量报告、资金费率成本、批量回测、Pine 对比 |
-| MS5（未开始） | M7-6 ~ M7-9、M7-12 ~ M7-14、M7-17、M1-8、M1-9、M3-3、M3-4、M3-7、M3-8、M3-13 ~ M3-18、M2-14、M10-1 ~ M10-4、M10-9 ~ M10-15，以及四条 🟡 的收口项 M3-5、M4-8、M8-7（待申请实盘 Key）、M8-8（代码完成，待公网反代与 TV 模板部署） | 公网反代与 TV alert 模板、实盘切换（Key/IP/权限运维动作）、熔断与在线阈值调整、今日盈亏与告警摘要、研究工作流与策略详情页、持仓量采集、配置视图与白名单热改、凭证健康、备份与自检（M9-10/12/14、M9-5、M9-11 与 M8-11/17/18/19 已提前在 MS4 收尾批次完成） |
+| MS5（未开始） | M7-6 ~ M7-9、M7-12 ~ M7-14、M7-17、M1-8、M1-9、M3-3、M3-4、M3-7、M3-8、M3-13 ~ M3-18、M2-16、M10-1 ~ M10-4、M10-9 ~ M10-15，以及四条 🟡 的收口项 M3-5、M4-8、M8-7（待申请实盘 Key）、M8-8（代码完成，待公网反代与 TV 模板部署） | 公网反代与 TV alert 模板、实盘切换（Key/IP/权限运维动作）、熔断与在线阈值调整、今日盈亏与告警摘要、研究工作流与策略详情页、持仓量采集、配置视图与白名单热改、凭证健康、备份与自检（M9-10/12/14、M9-5、M9-11 与 M8-11/17/18/19 已提前在 MS4 收尾批次完成） |
 | MS6（未开始） | M10-6、M10-7 | 上云、systemd 托管与开机自启（进程自愈由 M8-11 承担） |
 | MS7+（候选） | M5 全部（15 条）、M6 全部（14 条） | 因子库、组合管理 |
 
