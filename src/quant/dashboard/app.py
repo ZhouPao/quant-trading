@@ -27,6 +27,7 @@
 - GET /api/readiness 上线检查清单（双副本一致性/Pine 偏离/样本外/模拟盘时长，P0-2）
 - GET /api/portfolio 组合页聚合（配置/权重/快照/归因/再平衡记录，M6-14）
 - GET /api/candles   K 线面板（本地 parquet + 成交 + 持仓均价）
+- GET /api/footprint K 线页订单流足迹图（M2-14：本地逐笔成交 × K 线 → 分档买卖量/POC/imbalance）
 - GET /api/strategies 可用策略清单（含 param_spec / 生效来源 / 可编辑字段）
 - GET /api/strategies/{id}/params 单个策略的生效参数与来源
 - PUT /api/strategies/{id}/params 保存参数覆盖并写审计（写操作）
@@ -726,6 +727,15 @@ def create_app(
     ) -> JSONResponse:
         return JSONResponse(await service.candles(inst, bar, limit))
 
+    @app.get("/api/footprint")
+    async def footprint(
+        inst: str | None = Query(None, description="默认取 engine.inst"),
+        bar: str | None = Query(None, description="默认取 engine.bar"),
+        num_levels: int = Query(20, ge=4, le=50, description="bar 内价格档数（4~50）"),
+        limit: int = Query(300, ge=20, le=1000),
+    ) -> JSONResponse:
+        return JSONResponse(await service.footprint(inst, bar, num_levels, limit))
+
     @app.get("/api/strategies")
     async def strategies() -> JSONResponse:
         return JSONResponse({"strategies": await backtests.strategies()})
@@ -1201,6 +1211,7 @@ def create_app(
                     "/api/alerts",
                     "/api/equity",
                     "/api/candles",
+                    "/api/footprint",
                     "/api/strategies",
                     "/api/strategies/{id}/params",
                     "/api/strategies/{id}/param-changes",

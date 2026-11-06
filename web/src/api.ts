@@ -601,6 +601,42 @@ export type CandlesResponse = {
   degraded: string[];
 };
 
+/** 单个价格档的足迹聚合（M2-14）。 */
+export type FootprintLevel = {
+  price: string;
+  bid_vol: string; // 主动卖量（taker sell）
+  ask_vol: string; // 主动买量（taker buy）
+  delta: string; // ask_vol - bid_vol
+  total: string; // bid_vol + ask_vol
+};
+
+/** 单根 K 线的足迹（M2-14）。 */
+export type FootprintBar = {
+  ts: number;
+  open: string;
+  high: string;
+  low: string;
+  close: string;
+  vol: string;
+  poc_price: string; // 最大量档中点（POC）
+  poc_vol: string; // POC 对应量
+  imbalance: string; // bar 净 delta（买控为正，卖控为负）
+  cum_delta: string; // 跨 bar 累计 delta（含本 bar）
+  levels: FootprintLevel[];
+};
+
+export type FootprintResponse = {
+  ts: number;
+  inst: string;
+  bar: string;
+  /** true=OKX 模拟盘虚拟市场行情（与实盘不可互作参考） */
+  demo: boolean;
+  available_bars: string[];
+  num_levels: number;
+  bars: FootprintBar[];
+  degraded: string[];
+};
+
 export type ParamSpec = {
   name: string;
   type: "int" | "float" | "decimal" | "bool" | "str" | "choice";
@@ -1854,6 +1890,22 @@ export async function setKillSwitch(
 
 export async function fetchCandles(signal: AbortSignal, bar: string) {
   return getJson<CandlesResponse>(`/api/candles?bar=${bar}&limit=300`, signal);
+}
+
+/** M2-14：订单流足迹图（K 线页切换视图）。空值不传。 */
+export async function fetchFootprint(
+  signal: AbortSignal,
+  bar: string,
+  numLevels = 20,
+) {
+  const params = new URLSearchParams({
+    bar,
+    num_levels: String(numLevels),
+  });
+  return getJson<FootprintResponse>(
+    `/api/footprint?${params.toString()}`,
+    signal,
+  );
 }
 
 async function postJson<T>(

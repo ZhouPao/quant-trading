@@ -23,6 +23,7 @@ from redis.asyncio import Redis
 from quant.engine.live import EVAL_HISTORY_LIMIT
 from quant.execution.dead_letter import DeadLetterService
 from quant.execution.kill_switch import KillSwitch
+from quant.footprint import FootprintBar, aggregate_footprint
 from quant.foundation.config import Settings, SmtpSettings
 from quant.foundation.control import (
     CONTROL_AUDIT_KEY,
@@ -39,6 +40,8 @@ from quant.foundation.heartbeat import (
 )
 from quant.foundation.logger import get_logger
 from quant.foundation.schedule import day_start_ms_utc8
+from quant.models import Bar
+from quant.models.trade import Trade
 from quant.monitor.alert_service import AlertEvent, AlertService
 from quant.monitor.alerter import EmailAlerter
 from quant.okx.ws_client import ws_status_key
@@ -51,6 +54,7 @@ from quant.risk.pnl import round_trip_pnls
 from quant.state.sqlite_store import SQLiteStore
 from quant.storage.bar_storage import BarStorage
 from quant.storage.quality import QualityReporter
+from quant.storage.trade_storage import TradeStorage
 from quant.storage.validator import DataValidator
 from quant.strategies.loader import load_strategy_class
 from quant.strategies.params import ParamError, coerce_value
@@ -432,6 +436,8 @@ class DashboardService:
         self._settings = settings
         self._kill_switch = KillSwitch(redis)
         self._bars = BarStorage(settings.storage.data_dir)
+        # 订单流足迹图（M2-14）逐笔成交存储，与 K 线共用 data_dir
+        self._trades = TradeStorage(settings.storage.data_dir)
         # 看板只做「查告警 / 确认 / 静音」，不发邮件，故用未配置的 alerter
         self._alerts = AlertService(
             store, redis, EmailAlerter(SmtpSettings()), settings.monitor
@@ -2251,6 +2257,112 @@ class DashboardService:
             ],
             "fills": fills,
             "position": position,
+            "degraded": degraded,
+        }
+
+    async def footprint(
+        self,
+        inst: str | None = None,
+        bar: str | None = None,
+        num_levels: int = 20,
+        limit: int = 300,
+    ) -> dict[str, object]:
+        """订单流足迹图（M2-14）：本地逐笔成交 × 本地 K 线 → footprint 矩阵。
+
+        不做任何计算，只把已有数据拼成一个响应：每个 bar 内按价格档给出
+        主动买(ask)/主动卖(bid)量、delta、POC、bar 净 delta、累计 delta。
+        本地缺数据时返回空数组并标记 degraded，页面据此提示先同步逐笔成交。
+        """
+        now = int(time.time() * 1000)
+        inst = inst or self._settings.engine.inst
+        bar = bar or self._settings.engine.bar
+        degraded: list[str] = []
+
+        try:
+            available = await asyncio.to_thread(self._bars.list_bar_sizes, inst)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"footprint list_bar_sizes failed: {e}")
+            available = []
+        available.sort(key=_bar_size_key)
+
+        try:
+            bar_ms = DataValidator._bar_size_ms(bar)  # type: ignore[attr-defined]
+        except ValueError:
+            return {
+                "ts": now,
+                "inst": inst,
+                "bar": bar,
+                "available_bars": available,
+                "num_levels": num_levels,
+                "bars": [],
+                "degraded": ["bar"],
+            }
+
+        since = now - (limit + 1) * bar_ms
+
+        bars: list[Bar] = []
+        try:
+            bars = await asyncio.to_thread(
+                self._bars.load_bars, inst, bar, since, now
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"footprint bars read failed: {e}")
+            degraded.append("bars")
+        if not bars and "bars" not in degraded:
+            degraded.append("bars")
+
+        trades: list[Trade] = []
+        try:
+            trades = await asyncio.to_thread(
+                self._trades.load_trades, inst, since, now
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"footprint trades read failed: {e}")
+            degraded.append("trades")
+
+        fp_bars: list[FootprintBar] = []
+        if bars:
+            try:
+                fp_bars = await asyncio.to_thread(
+                    aggregate_footprint, trades, bars, num_levels
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"footprint aggregate failed: {e}")
+                degraded.append("aggregate")
+
+        return {
+            "ts": now,
+            "inst": inst,
+            "bar": bar,
+            # 行情口径标注（与 candles 一致）：模拟盘是独立虚拟市场
+            "demo": self._settings.okx.demo,
+            "available_bars": available,
+            "num_levels": num_levels,
+            "bars": [
+                {
+                    "ts": b.ts,
+                    "open": str(b.open),
+                    "high": str(b.high),
+                    "low": str(b.low),
+                    "close": str(b.close),
+                    "vol": str(b.vol),
+                    "poc_price": str(b.poc_price),
+                    "poc_vol": str(b.poc_vol),
+                    "imbalance": str(b.imbalance),
+                    "cum_delta": str(b.cum_delta),
+                    "levels": [
+                        {
+                            "price": str(lv.price),
+                            "bid_vol": str(lv.bid_vol),
+                            "ask_vol": str(lv.ask_vol),
+                            "delta": str(lv.delta),
+                            "total": str(lv.total),
+                        }
+                        for lv in b.levels
+                    ],
+                }
+                for b in fp_bars[-limit:]
+            ],
             "degraded": degraded,
         }
 

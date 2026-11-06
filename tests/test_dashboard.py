@@ -27,10 +27,12 @@ from quant.foundation.config import OKXSettings, Settings
 from quant.foundation.control import CONTROL_AUDIT_KEY, CONTROL_KEY
 from quant.foundation.heartbeat import SUPERVISOR_KEY
 from quant.models import Bar
+from quant.models.trade import Trade
 from quant.monitor.alerter import Alert
 from quant.monitor.monitor import Monitor
 from quant.state.sqlite_store import SQLiteStore
 from quant.storage.bar_storage import BarStorage
+from quant.storage.trade_storage import TradeStorage
 
 NOW = int(time.time() * 1000)
 
@@ -1852,6 +1854,133 @@ class TestCandles:
         assert result["bars"], "应有 K 线"
         assert all("confirm" in bar for bar in result["bars"])
         assert result["bars"][-1]["confirm"] in (0, 1)
+
+
+class TestFootprint:
+    """M2-14：订单流足迹图契约（后端聚合 + service 接线）。
+
+    写真实 K 线 + 真实逐笔成交到临时 data_dir，再走 service.footprint()
+    校验响应形状与聚合正确性（degraded / POC / imbalance / cum_delta）。
+    """
+
+    HOUR = 3_600_000
+
+    @staticmethod
+    def _bars(count: int, start_ts: int, inst: str) -> list[Bar]:
+        out = []
+        for i in range(count):
+            price = Decimal(str(100 + i))
+            out.append(
+                Bar(
+                    ts=start_ts + i * TestFootprint.HOUR,
+                    open=price,
+                    high=price + 1,
+                    low=price - 1,
+                    close=price,
+                    vol=Decimal("1.5"),
+                    vol_quote=price,
+                    confirm=1,
+                    inst_id=inst,
+                    bar_size="1H",
+                )
+            )
+        return out
+
+    @staticmethod
+    def _trades(bar_ts: int, inst: str, price: Decimal = Decimal("100.5")) -> list[Trade]:
+        """bar 中部放两笔：买量>卖量 → 该 bar 净 delta 为正。
+
+        price 必须落在对应 bar 的 [low, high] 内（bar i 的价心为 100+i，
+        low=价心-1、high=价心+1），否则会被聚合按区间外成交正确丢弃。
+        """
+        return [
+            Trade(
+                ts=bar_ts + 1_000,
+                inst_id=inst,
+                trade_id=f"t-buy-{bar_ts}",
+                px=price + Decimal("0.5"),
+                sz=Decimal("3"),
+                side="buy",
+            ),
+            Trade(
+                ts=bar_ts + 2_000,
+                inst_id=inst,
+                trade_id=f"t-sell-{bar_ts}",
+                px=price + Decimal("0.2"),
+                sz=Decimal("1"),
+                side="sell",
+            ),
+        ]
+
+    async def test_aggregates_levels_and_poc(self, candle_env) -> None:
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 5 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(5, start, inst))
+        TradeStorage(settings.storage.data_dir).save_trades(
+            self._trades(start, inst, Decimal("100"))
+        )
+
+        result = await service.footprint(limit=5)
+
+        assert result["inst"] == inst
+        assert result["bar"] == settings.engine.bar
+        assert result["num_levels"] == 20
+        assert "trades" not in result["degraded"]
+        assert "bars" not in result["degraded"]
+        assert "aggregate" not in result["degraded"]
+        assert len(result["bars"]) == 5
+
+        first = result["bars"][0]
+        assert set(first.keys()) >= {
+            "ts", "open", "high", "low", "close", "vol",
+            "poc_price", "poc_vol", "imbalance", "cum_delta", "levels",
+        }
+        # 第一根 bar 的逐笔：净 delta = ask(3) - bid(1) = 2
+        assert Decimal(first["imbalance"]) == Decimal("2")
+        assert Decimal(first["cum_delta"]) == Decimal("2")
+        assert all(
+            set(lv.keys()) == {"price", "bid_vol", "ask_vol", "delta", "total"}
+            for lv in first["levels"]
+        )
+        # POC 落在有成交的档（total 最大的档）
+        poc = max(first["levels"], key=lambda lv: Decimal(lv["total"]))
+        assert Decimal(poc["total"]) == Decimal("3")
+        assert first["poc_vol"] == poc["total"]
+
+    async def test_cum_delta_accumulates_across_bars(self, candle_env) -> None:
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 3 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(3, start, inst))
+        # 每根 bar 各放净 delta=+2 的成交
+        trades: list[Trade] = []
+        for i in range(3):
+            trades.extend(
+                self._trades(start + i * self.HOUR, inst, Decimal(str(100 + i)))
+            )
+        TradeStorage(settings.storage.data_dir).save_trades(trades)
+
+        result = await service.footprint(limit=3)
+
+        cum = [Decimal(b["cum_delta"]) for b in result["bars"]]
+        assert cum == [Decimal("2"), Decimal("4"), Decimal("6")]
+
+    async def test_empty_when_no_bars(self, candle_env) -> None:
+        service, _store, settings = candle_env
+
+        result = await service.footprint(limit=50)
+
+        assert result["bars"] == []
+        assert "bars" in result["degraded"]
+
+    async def test_invalid_bar_degraded(self, candle_env) -> None:
+        service, _store, _settings = candle_env
+
+        result = await service.footprint(bar="3X")
+
+        assert result["degraded"] == ["bar"]
+        assert result["bars"] == []
 
 
 class TestQualityApi:
