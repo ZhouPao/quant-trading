@@ -9,6 +9,7 @@ import {
   compactQty,
   fetchAll,
   fetchCandles,
+  fetchFootprint,
   fetchDeadLetters,
   fetchEquity,
   fetchTodayPnl,
@@ -90,6 +91,7 @@ import {
   type MonthlyReturn,
   type PineCompareResponse,
   type CandlesResponse,
+  type FootprintResponse,
   type DeadLetterItem,
   type DeadLettersResponse,
   type EngineResponse,
@@ -141,6 +143,7 @@ import {
   type CompareSort,
 } from "./compare";
 import { CandleChart } from "./chart/CandleChart";
+import { FootprintChart } from "./chart/FootprintChart";
 import { EChart } from "./chart/EChart";
 import { PortfolioPanel } from "./portfolio/PortfolioPanel";
 import { IndicatorBar } from "./chart/IndicatorBar";
@@ -4753,6 +4756,10 @@ function ChartPanel() {
   const [data, setData] = useState<CandlesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [settings, setSettings] = useState<ChartSettings>(loadSettings);
+  // M2-14：K 线 ↔ 足迹图 切换（同一时间轴，不叠加常驻）
+  const [view, setView] = useState<"kline" | "footprint">("kline");
+  const [fpData, setFpData] = useState<FootprintResponse | null>(null);
+  const [fpError, setFpError] = useState<string | null>(null);
 
   const updateSettings = useCallback((next: ChartSettings) => {
     setSettings(next);
@@ -4784,6 +4791,32 @@ function ChartPanel() {
       window.clearInterval(timer);
     };
   }, [bar]);
+
+  // M2-14：足迹图数据（仅 footprint 视图轮询，避免与 K 线双倍流量）
+  const fpSeq = useRef(0);
+  useEffect(() => {
+    if (view !== "footprint") return;
+    const controller = new AbortController();
+    const load = async () => {
+      const seq = ++fpSeq.current;
+      try {
+        const next = await fetchFootprint(controller.signal, bar);
+        if (seq !== fpSeq.current) return;
+        setFpData(next);
+        setFpError(null);
+      } catch (err) {
+        if ((err as Error).name === "AbortError") return;
+        if (seq !== fpSeq.current) return;
+        setFpError((err as Error).message);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), POLL_MS);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [bar, view]);
 
   const empty = data !== null && data.bars.length === 0;
   const staleBars = data?.degraded.includes("candles") ?? false;
@@ -4838,47 +4871,75 @@ function ChartPanel() {
               </button>
             ))}
           </div>
+          {/* M2-14：K 线 ↔ 足迹图 切换（同一时间轴，不叠加常驻） */}
+          <div className="seg" role="group" aria-label="图表模式">
+            <button
+              type="button"
+              className={view === "kline" ? "seg-btn seg-on" : "seg-btn"}
+              aria-pressed={view === "kline"}
+              onClick={() => setView("kline")}
+            >
+              K线
+            </button>
+            <button
+              type="button"
+              className={view === "footprint" ? "seg-btn seg-on" : "seg-btn"}
+              aria-pressed={view === "footprint"}
+              onClick={() => setView("footprint")}
+              title="订单流足迹图：每根 K 线内按价格档展示主动买/卖量与 POC/失衡"
+            >
+              足迹图
+            </button>
+          </div>
         </div>
       </div>
-      <IndicatorBar settings={settings} onChange={updateSettings} />
-      <div className="chart-box">
-        <CandleChart data={data} settings={settings} />
-        {empty && (
-          <div className="chart-empty">
-            {currentMissing
-              ? `本地暂无 ${bar} 周期的 K 线。运行 quant sync-candles --inst ${data?.inst ?? "BTC-USDT"} --bar ${bar} 同步最近数据，或用 quant fetch-candles --bar ${bar} --start ... --end ... 拉历史区间。`
-              : staleBars
-                ? "本地无该周期 K 线：先运行 quant sync-candles 同步行情"
-                : "暂无 K 线数据"}
+      {view === "kline" ? (
+        <>
+          <IndicatorBar settings={settings} onChange={updateSettings} />
+          <div className="chart-box">
+            <CandleChart data={data} settings={settings} />
+            {empty && (
+              <div className="chart-empty">
+                {currentMissing
+                  ? `本地暂无 ${bar} 周期的 K 线。运行 quant sync-candles --inst ${data?.inst ?? "BTC-USDT"} --bar ${bar} 同步最近数据，或用 quant fetch-candles --bar ${bar} --start ... --end ... 拉历史区间。`
+                  : staleBars
+                    ? "本地无该周期 K 线：先运行 quant sync-candles 同步行情"
+                    : "暂无 K 线数据"}
+              </div>
+            )}
+            {error && <div className="chart-empty">接口异常：{error}</div>}
           </div>
-        )}
-        {error && <div className="chart-empty">接口异常：{error}</div>}
-      </div>
-      <div className="chart-foot">
-        <span>数据来源：本地 parquet（{data?.bars.length ?? 0} 根）</span>
-        <span>
-          行情口径：
-          {data?.demo === false
-            ? "OKX 实盘"
-            : "OKX 模拟盘（Demo 虚拟市场，与实盘不可互作参考）"}
-        </span>
-        <span>成交点来自 SQLite fills</span>
-        {barStates.some((item) => item.state === "missing") && (
-          <span>带 · 的周期本地暂无数据（仍可切换查看提示）</span>
-        )}
-        {data && data.bars.length > 0 && data.bars.length < SPARSE_BARS && (
-          <span className="chart-stale">
-            该周期本地仅 {data.bars.length} 根 K 线：柱宽已限制，指标可能不完整；
-            运行 quant sync-candles --bar {data.bar} --lookback-bars 320 补历史
-          </span>
-        )}
-        {data &&
-          data.bars.length > 0 &&
-          data.bars[data.bars.length - 1].confirm === 0 && (
-            <span className="chart-stale">最后 1 根未收盘，数值还会变</span>
-          )}
-        <span>滚轮缩放，底部滑块拖动可见区间</span>
-      </div>
+          <div className="chart-foot">
+            <span>数据来源：本地 parquet（{data?.bars.length ?? 0} 根）</span>
+            <span>
+              行情口径：
+              {data?.demo === false
+                ? "OKX 实盘"
+                : "OKX 模拟盘（Demo 虚拟市场，与实盘不可互作参考）"}
+            </span>
+            <span>成交点来自 SQLite fills</span>
+            {barStates.some((item) => item.state === "missing") && (
+              <span>带 · 的周期本地暂无数据（仍可切换查看提示）</span>
+            )}
+            {data && data.bars.length > 0 && data.bars.length < SPARSE_BARS && (
+              <span className="chart-stale">
+                该周期本地仅 {data.bars.length} 根 K 线：柱宽已限制，指标可能不完整；
+                运行 quant sync-candles --bar {data.bar} --lookback-bars 320 补历史
+              </span>
+            )}
+            {data &&
+              data.bars.length > 0 &&
+              data.bars[data.bars.length - 1].confirm === 0 && (
+                <span className="chart-stale">最后 1 根未收盘，数值还会变</span>
+              )}
+            <span>滚轮缩放，底部滑块拖动可见区间</span>
+          </div>
+        </>
+      ) : (
+        <>
+          <FootprintChart data={fpData} error={fpError} />
+        </>
+      )}
     </section>
   );
 }

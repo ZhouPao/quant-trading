@@ -2092,6 +2092,122 @@ tbody tr.row-active td:first-child {
   letter-spacing: 0.05em;
 }
 
+/* ---------------- 订单流足迹图（M2-14） ---------------- */
+
+.fp-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.fp-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.fp-btn {
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  color: var(--dim);
+  border-radius: 5px;
+  padding: 2px 9px;
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.fp-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--dim);
+}
+
+.fp-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.fp-btn.fp-on {
+  color: var(--bg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.fp-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.fp-zoom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.fp-zoom input[type="range"] {
+  width: 120px;
+  accent-color: var(--accent);
+}
+
+.fp-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--dim);
+}
+
+.fp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+  margin-left: 8px;
+}
+
+.fp-dot:first-child {
+  margin-left: 0;
+}
+
+.fp-bid { background: #ef4444; }
+.fp-ask { background: #22c55e; }
+.fp-poc { background: #facc15; }
+.fp-imb { background: transparent; border: 1px solid #fb923c; }
+
+.fp-scroll {
+  overflow: auto;
+  min-height: 340px;
+  max-height: 620px;
+  height: auto;
+}
+
+.fp-svg {
+  display: block;
+}
+
+.fp-num {
+  font-family: var(--mono);
+}
+
+.fp-cell {
+  cursor: default;
+  transition: opacity 120ms ease;
+}
+
+.fp-cell:hover {
+  opacity: 0.78;
+}
+
+.fp-cell:hover rect[fill="transparent"] {
+  fill: rgba(226, 240, 228, 0.06);
+}
+
 /* ---------------- backtest ---------------- */
 
 .backtest {
