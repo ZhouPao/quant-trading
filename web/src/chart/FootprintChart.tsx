@@ -146,6 +146,45 @@ export function levelIndex(
 }
 
 /**
+ * 找出「有成交 bar 的最长连续段」（闭区间索引）。
+ *
+ * 为什么按最长段而不是首尾范围：本地逐笔可能断档（停机、只补了部分天数），
+ * 首尾范围会把中间的空白也框进来 —— 实机曾出现 146 根可见里 61 列全空。
+ * 聚焦最长连续段才能保证「打开就看到有数据的那一段」。
+ *
+ * 参数：bars 全部足迹 bar；`levels` 非空即视为该 bar 有成交
+ *   （后端对无成交 bar 返回空 levels，见 aggregate_footprint）。
+ * 返回：{ start, end } 闭区间，或 null（全无成交）。
+ * 不变量：多段等长时返回**最早**的一段，保证多次轮询结果稳定、不抖动。
+ */
+export function longestTradingSegment(
+  bars: FootprintBar[],
+): { start: number; end: number } | null {
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < bars.length; i++) {
+    if (bars[i].levels.length === 0) {
+      curStart = -1;
+      curLen = 0;
+      continue;
+    }
+    if (curStart < 0) {
+      curStart = i;
+      curLen = 0;
+    }
+    curLen += 1;
+    if (curLen > bestLen) {
+      bestLen = curLen;
+      bestStart = curStart;
+    }
+  }
+  if (bestStart < 0) return null;
+  return { start: bestStart, end: bestStart + bestLen - 1 };
+}
+
+/**
  * 按共享 zoom（百分比口径）切出与 K 线一致的时间窗。
  *
  * 参数：bars 全部足迹 bar；zoom 为 K 线 dataZoom 的 start/end 百分比，

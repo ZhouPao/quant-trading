@@ -4,6 +4,7 @@ import type { FootprintBar, FootprintResponse } from "../api";
 import {
   emptyMessage,
   levelIndex,
+  longestTradingSegment,
   readGrid,
   visiblePriceSpan,
   visibleWindow,
@@ -169,5 +170,58 @@ describe("全局价格网格（批7 核心回归）", () => {
   it("visiblePriceSpan 空窗退化为 {0,0}", () => {
     const grid = { low: 75000, step: 10, count: 100 };
     expect(visiblePriceSpan([], grid)).toEqual({ minIdx: 0, maxIdx: 0 });
+  });
+});
+
+describe("longestTradingSegment（自动聚焦最长连续段）", () => {
+  const empty = (ts: number) => bar(ts, [], []);
+
+  it("无 bar 或全无成交时返回 null", () => {
+    expect(longestTradingSegment([])).toBeNull();
+    expect(longestTradingSegment([empty(1), empty(2)])).toBeNull();
+  });
+
+  it("单段返回闭区间索引", () => {
+    const bars = [
+      empty(1), bar(2, [5], [75005], true), bar(3, [6], [75015], true), empty(4),
+    ];
+    expect(longestTradingSegment(bars)).toEqual({ start: 1, end: 2 });
+  });
+
+  it("多段取最长段", () => {
+    const bars = [
+      empty(0),
+      bar(1, [1], [75005], true), bar(2, [2], [75015], true),
+      empty(3),
+      bar(4, [3], [75025], true), bar(5, [4], [75035], true), bar(6, [5], [75045], true),
+      empty(7),
+    ];
+    expect(longestTradingSegment(bars)).toEqual({ start: 4, end: 6 });
+  });
+
+  it("等长多段取最早的一段（保证轮询时不抖动）", () => {
+    const tie = [
+      bar(0, [1], [75005], true), bar(1, [2], [75015], true),
+      empty(2),
+      bar(3, [3], [75025], true), bar(4, [4], [75035], true),
+    ];
+    expect(longestTradingSegment(tie)).toEqual({ start: 0, end: 1 });
+  });
+
+  it("全部有成交时返回整段（等价于不缩放）", () => {
+    const bars = [bar(0, [1], [75005], true), bar(1, [2], [75015], true)];
+    expect(longestTradingSegment(bars)).toEqual({ start: 0, end: 1 });
+  });
+
+  it("回归：首尾有量但中间断档时不返回首尾范围", () => {
+    // 旧实现取「第一个有量 ~ 最后一个有量」= {0,5}，把 2..3 的空洞也框进来
+    const bars = [
+      bar(0, [1], [75005], true),
+      bar(1, [2], [75015], true),
+      empty(2), empty(3),
+      bar(4, [3], [75025], true), bar(5, [4], [75035], true),
+    ];
+    expect(longestTradingSegment(bars)).toEqual({ start: 0, end: 1 });
+    expect(longestTradingSegment(bars)).not.toEqual({ start: 0, end: 5 });
   });
 });

@@ -145,7 +145,7 @@ import {
 } from "./compare";
 import { CandleChart } from "./chart/CandleChart";
 import type { ZoomRange } from "./chart/options";
-import { FootprintChart } from "./chart/FootprintChart";
+import { FootprintChart, longestTradingSegment } from "./chart/FootprintChart";
 import { EChart } from "./chart/EChart";
 import { PortfolioPanel } from "./portfolio/PortfolioPanel";
 import { IndicatorBar } from "./chart/IndicatorBar";
@@ -4817,13 +4817,13 @@ function ChartPanel() {
         // 本地逐笔常只补了最近几天，而 K 线有 300 根；若停在末尾，
         // 打开先看到几十根空白列。只在首次自动定位，之后尊重用户缩放。
         if (!autoZoomedRef.current && next.bars.length > 0) {
-          const idx = next.bars
-            .map((b, i) => (b.levels.length > 0 ? i : -1))
-            .filter((i) => i >= 0);
-          if (idx.length > 0 && idx[0] > 0) {
+          // 聚焦「有成交的最长连续段」，而不是首尾范围：断档时首尾范围会把
+          // 中间的空白一起框进来（实机曾 146 根里 61 列全空）。
+          const seg = longestTradingSegment(next.bars);
+          if (seg) {
             const total = next.bars.length;
-            const start = Math.max(0, idx[0] - 1);
-            const end = Math.min(total, idx[idx.length - 1] + 2);
+            const start = Math.max(0, seg.start - 1);
+            const end = Math.min(total, seg.end + 2);
             setZoom({
               start: (start / total) * 100,
               end: (end / total) * 100,
