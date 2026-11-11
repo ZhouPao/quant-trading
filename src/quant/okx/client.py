@@ -215,6 +215,10 @@ class OKXClient:
         端点：GET /api/v5/market/history-trades
         - after: 上次最旧 tradeId，返回它之前的数据（更旧）；None 从最新开始
         - limit: 1-100，默认 100（OKX 上限 100）
+
+        注：OKX 另有 before 参数（返回比它更新的数据），但它只给「最新 N 条」，
+        会跳过中间区间，无法连续补齐断档，故本方法不暴露 before；
+        补断档统一用 `after=None` 从最新往旧连续翻（见 TradeFetcher._catch_up）。
         """
         params = {"instId": inst_id, "limit": str(min(limit, 100))}
         if after is not None:

@@ -132,6 +132,28 @@ class TradeStorage:
                 best_id = str(row["trade_id"])
         return best_id
 
+    def latest_trade_ts(self, inst_id: str) -> int | None:
+        """返回已存最大（最新）成交时间戳（UTC ms），供补断档判断接续点。
+
+        为什么不用 trade_id 比较：OKX tradeId 是数字字符串，长度不一，
+        字符串字典序与数值序不一致（"999" > "1000"），用时间戳判断才可靠。
+        """
+        validate_inst_id(inst_id)
+        inst_type = self._infer_type(inst_id)
+        dir_ = self._root / "trades" / inst_type / inst_id
+        if not dir_.exists():
+            return None
+        best = -1
+        for p in sorted(dir_.glob("*.parquet")):
+            try:
+                df = pd.read_parquet(p, engine="pyarrow", columns=["ts"])
+            except Exception:  # noqa: BLE001
+                continue
+            if df.empty:
+                continue
+            best = max(best, int(df["ts"].max()))
+        return best if best >= 0 else None
+
     # -------------------- 内部 --------------------
 
     def _path_for(self, inst_id: str, date: str) -> Path:

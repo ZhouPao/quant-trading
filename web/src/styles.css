@@ -2180,11 +2180,44 @@ tbody tr.row-active td:first-child {
 .fp-poc { background: #facc15; }
 .fp-imb { background: transparent; border: 1px solid #fb923c; }
 
+/* 同屏副图：与上方 K 线共用 card 视觉，但用分隔标题区分层级 */
+.fp-panel {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.chart-hover-strip {
+  margin: 2px 0 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+  min-height: 16px;
+}
+
+.fp-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-right: 8px;
+}
+
+.fp-hint {
+  font-size: 10px;
+  color: var(--dim);
+  margin-left: auto;
+}
+
+.fp-controls {
+  flex-wrap: wrap;
+}
+
 .fp-scroll {
   overflow: auto;
-  min-height: 340px;
-  max-height: 620px;
+  min-height: 200px;
+  max-height: 520px;
   height: auto;
+  margin-top: 6px;
 }
 
 .fp-svg {

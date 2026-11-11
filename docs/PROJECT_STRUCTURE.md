@@ -14,6 +14,9 @@ quant-trading/
 ├── config/                    # 配置（不入 git）
 ├── src/                       # 源码
 │   └── quant/
+├── web/                       # 前端（React + Vite；npm run build 产物 web/dist 由 dashboard 挂载）
+│   ├── src/api/               # 请求封装与轮询调度（如 footprintLoader.ts）
+│   └── src/chart/             # K 线（ECharts）/ 订单流足迹（SVG）及联动纯函数
 ├── tests/                     # 测试
 ├── notebooks/                 # 策略研究笔记本
 ├── data/                      # 历史数据（不入 git）

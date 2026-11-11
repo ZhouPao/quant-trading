@@ -731,7 +731,9 @@ def create_app(
     async def footprint(
         inst: str | None = Query(None, description="默认取 engine.inst"),
         bar: str | None = Query(None, description="默认取 engine.bar"),
-        num_levels: int = Query(20, ge=4, le=50, description="bar 内价格档数（4~50）"),
+        num_levels: int = Query(
+            24, ge=4, le=60, description="每根 K 线的目标价格档数（4~60）"
+        ),
         limit: int = Query(300, ge=20, le=1000),
     ) -> JSONResponse:
         return JSONResponse(await service.footprint(inst, bar, num_levels, limit))

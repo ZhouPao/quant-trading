@@ -11,6 +11,7 @@ import {
   fetchCandles,
   fetchFootprint,
   fetchDeadLetters,
+  createPollingLoader,
   fetchEquity,
   fetchTodayPnl,
   fetchBindings,
@@ -143,6 +144,7 @@ import {
   type CompareSort,
 } from "./compare";
 import { CandleChart } from "./chart/CandleChart";
+import type { ZoomRange } from "./chart/options";
 import { FootprintChart } from "./chart/FootprintChart";
 import { EChart } from "./chart/EChart";
 import { PortfolioPanel } from "./portfolio/PortfolioPanel";
@@ -4756,10 +4758,16 @@ function ChartPanel() {
   const [data, setData] = useState<CandlesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [settings, setSettings] = useState<ChartSettings>(loadSettings);
-  // M2-14：K 线 ↔ 足迹图 切换（同一时间轴，不叠加常驻）
-  const [view, setView] = useState<"kline" | "footprint">("kline");
+  // M2-14 批7：默认同屏（K 线上 / 足迹下），共享时间窗与十字光标。
+  // 旧版二选一切换会让 K 线消失，无法结合趋势读订单流（用户反馈）。
+  const [view, setView] = useState<"kline" | "split">("split");
   const [fpData, setFpData] = useState<FootprintResponse | null>(null);
   const [fpError, setFpError] = useState<string | null>(null);
+  // 共享联动状态：zoom 为 ECharts dataZoom 的百分比口径
+  const [zoom, setZoom] = useState<ZoomRange | null>(null);
+  // 足迹首次自动聚焦有量段：只做一次，之后用户缩放优先
+  const autoZoomedRef = useRef(false);
+  const [hoverTs, setHoverTs] = useState<number | null>(null);
 
   const updateSettings = useCallback((next: ChartSettings) => {
     setSettings(next);
@@ -4792,27 +4800,44 @@ function ChartPanel() {
     };
   }, [bar]);
 
-  // M2-14：足迹图数据（仅 footprint 视图轮询，避免与 K 线双倍流量）
-  const fpSeq = useRef(0);
+  // M2-14：足迹图数据（同屏视图才轮询，切回纯 K 线即停，避免双倍流量）。
+  // 该接口要读逐笔 parquet 并聚合，耗时可能超过 POLL_MS。旧实现每轮轮询都
+  // 递增 fpSeq 并让上一轮结果"过期"：请求比轮询慢时，每轮结果都会被下一轮
+  // 判为过期而丢弃，fpData 恒为 null，页面永远显示空态文案。
+  // 改由 createPollingLoader 统一保证「在途跳过 + 取消后不写状态」。
   useEffect(() => {
-    if (view !== "footprint") return;
+    if (view !== "split") return;
     const controller = new AbortController();
-    const load = async () => {
-      const seq = ++fpSeq.current;
-      try {
-        const next = await fetchFootprint(controller.signal, bar);
-        if (seq !== fpSeq.current) return;
+    const loader = createPollingLoader(
+      () => fetchFootprint(controller.signal, bar),
+      (next) => {
         setFpData(next);
         setFpError(null);
-      } catch (err) {
-        if ((err as Error).name === "AbortError") return;
-        if (seq !== fpSeq.current) return;
-        setFpError((err as Error).message);
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), POLL_MS);
+        // 首次拿到数据时，把时间窗聚焦到「有逐笔成交的那一段」：
+        // 本地逐笔常只补了最近几天，而 K 线有 300 根；若停在末尾，
+        // 打开先看到几十根空白列。只在首次自动定位，之后尊重用户缩放。
+        if (!autoZoomedRef.current && next.bars.length > 0) {
+          const idx = next.bars
+            .map((b, i) => (b.levels.length > 0 ? i : -1))
+            .filter((i) => i >= 0);
+          if (idx.length > 0 && idx[0] > 0) {
+            const total = next.bars.length;
+            const start = Math.max(0, idx[0] - 1);
+            const end = Math.min(total, idx[idx.length - 1] + 2);
+            setZoom({
+              start: (start / total) * 100,
+              end: (end / total) * 100,
+            });
+          }
+          autoZoomedRef.current = true;
+        }
+      },
+      (message) => setFpError(message),
+    );
+    void loader.load();
+    const timer = window.setInterval(() => void loader.load(), POLL_MS);
     return () => {
+      loader.cancel();
       controller.abort();
       window.clearInterval(timer);
     };
@@ -4871,74 +4896,92 @@ function ChartPanel() {
               </button>
             ))}
           </div>
-          {/* M2-14：K 线 ↔ 足迹图 切换（同一时间轴，不叠加常驻） */}
+          {/* M2-14 批7：默认同屏，K 线与足迹共享时间轴/缩放/十字光标 */}
           <div className="seg" role="group" aria-label="图表模式">
             <button
               type="button"
               className={view === "kline" ? "seg-btn seg-on" : "seg-btn"}
               aria-pressed={view === "kline"}
               onClick={() => setView("kline")}
+              title="只显示 K 线（停止足迹数据轮询）"
             >
-              K线
+              仅K线
             </button>
             <button
               type="button"
-              className={view === "footprint" ? "seg-btn seg-on" : "seg-btn"}
-              aria-pressed={view === "footprint"}
-              onClick={() => setView("footprint")}
-              title="订单流足迹图：每根 K 线内按价格档展示主动买/卖量与 POC/失衡"
+              className={view === "split" ? "seg-btn seg-on" : "seg-btn"}
+              aria-pressed={view === "split"}
+              onClick={() => setView("split")}
+              title="K 线 + 订单流足迹同屏：共享缩放与十字光标，价格轴全局对齐"
             >
-              足迹图
+              K线+足迹
             </button>
           </div>
         </div>
       </div>
-      {view === "kline" ? (
-        <>
-          <IndicatorBar settings={settings} onChange={updateSettings} />
-          <div className="chart-box">
-            <CandleChart data={data} settings={settings} />
-            {empty && (
-              <div className="chart-empty">
-                {currentMissing
-                  ? `本地暂无 ${bar} 周期的 K 线。运行 quant sync-candles --inst ${data?.inst ?? "BTC-USDT"} --bar ${bar} 同步最近数据，或用 quant fetch-candles --bar ${bar} --start ... --end ... 拉历史区间。`
-                  : staleBars
-                    ? "本地无该周期 K 线：先运行 quant sync-candles 同步行情"
-                    : "暂无 K 线数据"}
-              </div>
-            )}
-            {error && <div className="chart-empty">接口异常：{error}</div>}
+      <IndicatorBar settings={settings} onChange={updateSettings} />
+      <div className="chart-box">
+        <CandleChart
+          data={data}
+          settings={settings}
+          zoom={zoom}
+          onZoom={setZoom}
+          hoverTs={hoverTs}
+          onHoverTs={setHoverTs}
+        />
+        {empty && (
+          <div className="chart-empty">
+            {currentMissing
+              ? `本地暂无 ${bar} 周期的 K 线。运行 quant sync-candles --inst ${data?.inst ?? "BTC-USDT"} --bar ${bar} 同步最近数据，或用 quant fetch-candles --bar ${bar} --start ... --end ... 拉历史区间。`
+              : staleBars
+                ? "本地无该周期 K 线：先运行 quant sync-candles 同步行情"
+                : "暂无 K 线数据"}
           </div>
-          <div className="chart-foot">
-            <span>数据来源：本地 parquet（{data?.bars.length ?? 0} 根）</span>
-            <span>
-              行情口径：
-              {data?.demo === false
-                ? "OKX 实盘"
-                : "OKX 模拟盘（Demo 虚拟市场，与实盘不可互作参考）"}
-            </span>
-            <span>成交点来自 SQLite fills</span>
-            {barStates.some((item) => item.state === "missing") && (
-              <span>带 · 的周期本地暂无数据（仍可切换查看提示）</span>
-            )}
-            {data && data.bars.length > 0 && data.bars.length < SPARSE_BARS && (
-              <span className="chart-stale">
-                该周期本地仅 {data.bars.length} 根 K 线：柱宽已限制，指标可能不完整；
-                运行 quant sync-candles --bar {data.bar} --lookback-bars 320 补历史
-              </span>
-            )}
-            {data &&
-              data.bars.length > 0 &&
-              data.bars[data.bars.length - 1].confirm === 0 && (
-                <span className="chart-stale">最后 1 根未收盘，数值还会变</span>
-              )}
-            <span>滚轮缩放，底部滑块拖动可见区间</span>
+        )}
+        {error && <div className="chart-empty">接口异常：{error}</div>}
+      </div>
+      <div className="chart-foot">
+        <span>数据来源：本地 parquet（{data?.bars.length ?? 0} 根）</span>
+        <span>
+          行情口径：
+          {data?.demo === false
+            ? "OKX 实盘"
+            : "OKX 模拟盘（Demo 虚拟市场，与实盘不可互作参考）"}
+        </span>
+        <span>成交点来自 SQLite fills</span>
+        {barStates.some((item) => item.state === "missing") && (
+          <span>带 · 的周期本地暂无数据（仍可切换查看提示）</span>
+        )}
+        {data && data.bars.length > 0 && data.bars.length < SPARSE_BARS && (
+          <span className="chart-stale">
+            该周期本地仅 {data.bars.length} 根 K 线：柱宽已限制，指标可能不完整；
+            运行 quant sync-candles --bar {data.bar} --lookback-bars 320 补历史
+          </span>
+        )}
+        {data &&
+          data.bars.length > 0 &&
+          data.bars[data.bars.length - 1].confirm === 0 && (
+            <span className="chart-stale">最后 1 根未收盘，数值还会变</span>
+          )}
+        <span>滚轮缩放，底部滑块拖动可见区间</span>
+      </div>
+      {/* M2-14 批7：同屏足迹副图，与上方 K 线共享 zoom / hoverTs */}
+      {view === "split" && (
+        <section className="fp-panel">
+          <div className="chart-hover-strip">
+            {hoverTs !== null
+              ? `十字光标：${stamp(hoverTs)} — K 线与足迹列同步高亮`
+              : "在 K 线或足迹图上移动鼠标，两图十字光标联动；滚轮缩放同步"}
           </div>
-        </>
-      ) : (
-        <>
-          <FootprintChart data={fpData} error={fpError} />
-        </>
+          <FootprintChart
+            data={fpData}
+            error={fpError}
+            zoom={zoom}
+            hoverTs={hoverTs}
+            onHoverTs={setHoverTs}
+            onZoom={setZoom}
+          />
+        </section>
       )}
     </section>
   );

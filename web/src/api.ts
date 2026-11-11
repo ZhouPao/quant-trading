@@ -1,3 +1,10 @@
+/**
+ * 足迹图轮询调度器：与 HTTP 请求同属 API 层，统一从这里导出，
+ * 避免 App.tsx 直接依赖内部子模块路径。
+ */
+export { createPollingLoader } from "./api/footprintLoader";
+export type { PollingLoader } from "./api/footprintLoader";
+
 export type Heartbeat = {
   online: boolean;
   last_ts: number | null;
@@ -601,13 +608,23 @@ export type CandlesResponse = {
   degraded: string[];
 };
 
-/** 单个价格档的足迹聚合（M2-14）。 */
+/** 单个价格档的足迹聚合（M2-14 批7：index 为全局价格网格索引）。 */
 export type FootprintLevel = {
+  /** 全局档索引：前端据此把档映射到固定 y，同一水平线恒为同一价格。
+   * 老后端不带该字段时前端回退用 price 计算（滚动升级兼容）。 */
+  index?: number;
   price: string;
   bid_vol: string; // 主动卖量（taker sell）
   ask_vol: string; // 主动买量（taker buy）
   delta: string; // ask_vol - bid_vol
   total: string; // bid_vol + ask_vol
+};
+
+/** 全局统一价格网格：整段 K 线共用同一档边界（M2-14 批7）。 */
+export type PriceGrid = {
+  low: string; // 第 0 档下边界价
+  step: string; // 档宽（全局固定）
+  count: number; // 档数
 };
 
 /** 单根 K 线的足迹（M2-14）。 */
@@ -634,6 +651,12 @@ export type FootprintResponse = {
   available_bars: string[];
   num_levels: number;
   bars: FootprintBar[];
+  /** 全局价格网格（批7）。老后端无此字段时前端退化为逐 bar 相对档位。 */
+  price_grid?: PriceGrid;
+  /** 后端三层计数：K 线根数 / 逐笔成交笔数 / 聚合出的足迹 bar 数。
+   * 前端据此区分「缺 K 线」与「有 K 线但没成交」，避免把降级显示成没数据。
+   * 可选是为了兼容滚动升级中尚未部署新版的后端。 */
+  counts?: { bars: number; trades: number; fp_bars: number };
   degraded: string[];
 };
 
@@ -1896,7 +1919,9 @@ export async function fetchCandles(signal: AbortSignal, bar: string) {
 export async function fetchFootprint(
   signal: AbortSignal,
   bar: string,
-  numLevels = 20,
+  // numLevels 语义 =「每根 K 线的目标档数」：24 让单根 1H 约有 24 档，
+  // 而不是批7 前的 5 档（档宽被整段跨度稀释）。落在 4~60 与新旧后端均兼容。
+  numLevels = 24,
 ) {
   const params = new URLSearchParams({
     bar,

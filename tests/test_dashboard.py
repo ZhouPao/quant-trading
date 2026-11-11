@@ -1925,11 +1925,24 @@ class TestFootprint:
 
         assert result["inst"] == inst
         assert result["bar"] == settings.engine.bar
-        assert result["num_levels"] == 20
+        # 批7 二次修正：num_levels 语义是「每根 K 线目标档数」，默认 24
+        assert result["num_levels"] == 24
         assert "trades" not in result["degraded"]
         assert "bars" not in result["degraded"]
         assert "aggregate" not in result["degraded"]
         assert len(result["bars"]) == 5
+        # 批7：全局价格网格必须透出，且档位带全局 index
+        grid = result["price_grid"]
+        assert set(grid) == {"low", "step", "count"}
+        assert Decimal(grid["step"]) > 0 and grid["count"] > 0
+        # 定点格式：科学计数法会让 tooltip 与价格轴刻度难读
+        assert "E" not in grid["low"].upper()
+        assert "E" not in grid["step"].upper()
+        assert all(
+            "E" not in lv["price"].upper()
+            for bar in result["bars"]
+            for lv in bar["levels"]
+        )
 
         first = result["bars"][0]
         assert set(first.keys()) >= {
@@ -1940,9 +1953,16 @@ class TestFootprint:
         assert Decimal(first["imbalance"]) == Decimal("2")
         assert Decimal(first["cum_delta"]) == Decimal("2")
         assert all(
-            set(lv.keys()) == {"price", "bid_vol", "ask_vol", "delta", "total"}
+            set(lv.keys()) == {
+                "index", "price", "bid_vol", "ask_vol", "delta", "total",
+            }
             for lv in first["levels"]
         )
+        # 同一 index 恒对应同一价格：这是「价格轴全局对齐」的契约
+        by_index: dict[int, str] = {}
+        for bar in result["bars"]:
+            for lv in bar["levels"]:
+                assert by_index.setdefault(lv["index"], lv["price"]) == lv["price"]
         # POC 落在有成交的档（total 最大的档）
         poc = max(first["levels"], key=lambda lv: Decimal(lv["total"]))
         assert Decimal(poc["total"]) == Decimal("3")
@@ -1966,6 +1986,47 @@ class TestFootprint:
         cum = [Decimal(b["cum_delta"]) for b in result["bars"]]
         assert cum == [Decimal("2"), Decimal("4"), Decimal("6")]
 
+    async def test_per_bar_level_density_not_diluted_by_full_span(
+        self, candle_env
+    ) -> None:
+        """核心回归：单根 K 线档数不能被「整段 12.5 天跨度」稀释。
+
+        300 根 1H、整体从 74000 涨到 82000（跨度 8000）但单根振幅仅 400：
+        旧算法 step=100 → 每根 4 档（用户反馈「完全没用」）；
+        新算法按单根振幅中位数定档 → 每根应 ≥12 档。
+        """
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        self.HOUR = 3_600_000
+        bars = []
+        for i in range(300):
+            base = Decimal(74000 + i * 26)
+            bars.append(
+                Bar(
+                    ts=NOW - 300 * self.HOUR + i * self.HOUR,
+                    open=base, high=base + 200, low=base - 200,
+                    close=base + 50, vol=Decimal("1"), vol_quote=Decimal("0"),
+                    confirm=1, inst_id=inst, bar_size="1H",
+                )
+            )
+        BarStorage(settings.storage.data_dir).save_bars(bars)
+        # 只在最后一根放一笔成交，确保它一定有 levels
+        last = bars[-1]
+        TradeStorage(settings.storage.data_dir).save_trades([
+            Trade(
+                ts=last.ts + 1_000, inst_id=inst, trade_id="t-1",
+                px=Decimal(74150), sz=Decimal("1"), side="buy",
+            )
+        ])
+
+        result = await service.footprint(limit=300)
+
+        grid = result["price_grid"]
+        assert Decimal(grid["step"]) < Decimal(50), "档宽仍被整段跨度稀释"
+        last_bar = result["bars"][-1]
+        assert len(last_bar["levels"]) >= 12, "单根 K 线档数仍然过少"
+        assert result["num_levels"] == 24
+
     async def test_empty_when_no_bars(self, candle_env) -> None:
         service, _store, settings = candle_env
 
@@ -1981,6 +2042,68 @@ class TestFootprint:
 
         assert result["degraded"] == ["bar"]
         assert result["bars"] == []
+        # 早返回分支也必须带 counts，前端统一读该字段
+        assert result["counts"] == {"bars": 0, "trades": 0, "fp_bars": 0}
+
+    async def test_counts_expose_kline_trade_and_footprint_totals(
+        self, candle_env
+    ) -> None:
+        """三层计数让前端能区分「缺 K 线」与「有 K 线但没成交」。
+
+        回归：过去只有 bars 数组，页面把 300 根全 0 档位静默渲染，
+        用户无法判断到底缺哪份数据（硬规则 #7 显式降级）。
+        """
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 5 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(5, start, inst))
+        TradeStorage(settings.storage.data_dir).save_trades(
+            self._trades(start, inst, Decimal("100"))
+        )
+
+        result = await service.footprint(limit=5)
+
+        assert result["counts"] == {"bars": 5, "trades": 2, "fp_bars": 5}
+        assert len(result["bars"]) == 5
+        assert result["degraded"] == []
+
+    async def test_bars_without_trades_marks_no_trades(self, candle_env) -> None:
+        """读到 0 笔成交必须显式降级，且仍返回 bar（不静默画成全 0 网格）。"""
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 3 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(3, start, inst))
+
+        result = await service.footprint(limit=3)
+
+        assert "no_trades" in result["degraded"]
+        assert "trades" not in result["degraded"]  # 读取成功，不是读取失败
+        assert result["counts"] == {"bars": 3, "trades": 0, "fp_bars": 3}
+        # 每根 K 线仍产出一个 FootprintBar，但无成交时 levels 为空
+        # （省响应体积；前端按 bar.low/high 推导档区间画底色）
+        assert len(result["bars"]) == 3
+        assert all(bar["levels"] == [] for bar in result["bars"])
+        assert all(bar["poc_vol"] == "0" for bar in result["bars"])
+
+    async def test_aggregate_failure_is_surfaced(self, candle_env, monkeypatch) -> None:
+        """纯函数抛错时不能静默返回空数组：标记 aggregate 且 counts 保留输入数。"""
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 2 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(2, start, inst))
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("aggregate exploded")
+
+        monkeypatch.setattr(
+            "quant.dashboard.service.aggregate_footprint", _boom
+        )
+
+        result = await service.footprint(limit=2)
+
+        assert "aggregate" in result["degraded"]
+        assert result["bars"] == []
+        assert result["counts"] == {"bars": 2, "trades": 0, "fp_bars": 0}
 
 
 class TestQualityApi:

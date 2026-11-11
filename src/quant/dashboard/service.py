@@ -23,7 +23,11 @@ from redis.asyncio import Redis
 from quant.engine.live import EVAL_HISTORY_LIMIT
 from quant.execution.dead_letter import DeadLetterService
 from quant.execution.kill_switch import KillSwitch
-from quant.footprint import FootprintBar, aggregate_footprint
+from quant.footprint import (
+    FootprintBar,
+    aggregate_footprint,
+    build_price_grid,
+)
 from quant.foundation.config import Settings, SmtpSettings
 from quant.foundation.control import (
     CONTROL_AUDIT_KEY,
@@ -2264,14 +2268,41 @@ class DashboardService:
         self,
         inst: str | None = None,
         bar: str | None = None,
-        num_levels: int = 20,
+        num_levels: int = 24,
         limit: int = 300,
     ) -> dict[str, object]:
         """订单流足迹图（M2-14）：本地逐笔成交 × 本地 K 线 → footprint 矩阵。
 
-        不做任何计算，只把已有数据拼成一个响应：每个 bar 内按价格档给出
-        主动买(ask)/主动卖(bid)量、delta、POC、bar 净 delta、累计 delta。
-        本地缺数据时返回空数组并标记 degraded，页面据此提示先同步逐笔成交。
+        职责：读取本地 parquet（K 线 + 逐笔成交），委托纯函数
+        `aggregate_footprint` 聚合，再序列化成看板 JSON。本方法不做计算、
+        不写盘、不访问交易所；所有 IO 经 `asyncio.to_thread` 让出事件循环。
+
+        参数：
+            inst: 产品 ID，None 时取 `engine.inst`。
+            bar: K 线周期，None 时取 `engine.bar`；非法值直接返回降级响应。
+            num_levels: **每根 K 线**的目标价格档数（4~60，由路由层校验）。
+                档宽 = 单根 K 线振幅中位数 / num_levels，再向下取整齐值；
+                全局档数由整段价格跨度 / 档宽决定，通常远大于该值。
+                （批7 前曾误解为「全局档数」，导致档宽被整段跨度稀释到 100
+                美元、单根 1H 只剩 3~5 档，足迹图失去信息量。）
+            limit: 最多返回多少根足迹 bar（尾部截断，跟随最新）。
+
+        返回：含 `bars` / `price_grid` / `degraded` / `counts` / `available_bars`
+        的字典。`price_grid`（low/step/count）是整段 K 线共用的价格轴，
+        每个档位带全局 `index`，前端据此把档映射到固定 y —— 同一水平线
+        恒为同一价格，价格趋势不会被逐 bar 归一化抹平（批7 修复）。
+        `counts` 暴露三层真实计数，供前端区分「接口没成功」与「有 K 线但没成交」。
+
+        不变量 / 边界：
+        - 聚合对每根 K 线恒定产出 1 个 FootprintBar，即使该 bar 无成交也会
+          生成全 0 档位；故 `bars == []` 只可能来自「K 线为空」或「聚合抛错」，
+          绝不代表「缺逐笔成交」。
+        - 任一数据源读取失败都追加 `degraded` 条目；成交读取成功但为 0 笔时
+          追加 `no_trades`（与读取失败的 `trades` 区分），供页面给准确提示。
+        - `since = now - (limit + 1) * bar_ms`，与 `/api/candles` 同口径。
+
+        已知坑：`fp_bars[-limit:]` 只截返回值，`counts.fp_bars` 是聚合总数，
+        bars 多于 limit 时两者不等，排查时不要混用。
         """
         now = int(time.time() * 1000)
         inst = inst or self._settings.engine.inst
@@ -2288,6 +2319,8 @@ class DashboardService:
         try:
             bar_ms = DataValidator._bar_size_ms(bar)  # type: ignore[attr-defined]
         except ValueError:
+            # 早返回分支也必须带 counts：前端统一读 data.counts，缺字段会让
+            # 「周期非法」被误判成「接口没成功」。
             return {
                 "ts": now,
                 "inst": inst,
@@ -2295,6 +2328,8 @@ class DashboardService:
                 "available_bars": available,
                 "num_levels": num_levels,
                 "bars": [],
+                "price_grid": {"low": "0", "step": "1", "count": 1},
+                "counts": {"bars": 0, "trades": 0, "fp_bars": 0},
                 "degraded": ["bar"],
             }
 
@@ -2312,6 +2347,7 @@ class DashboardService:
             degraded.append("bars")
 
         trades: list[Trade] = []
+        trades_failed = False
         try:
             trades = await asyncio.to_thread(
                 self._trades.load_trades, inst, since, now
@@ -2319,15 +2355,25 @@ class DashboardService:
         except Exception as e:  # noqa: BLE001
             log.warning(f"footprint trades read failed: {e}")
             degraded.append("trades")
+            trades_failed = True
+        # 「读到 0 笔」与「读取失败」必须分开：前者前端提示同步成交，后者提示
+        # 数据损坏。合并成静默空数组会让页面把「缺成交」画成 300 根全 0 档位。
+        if not trades_failed and not trades:
+            degraded.append("no_trades")
 
         fp_bars: list[FootprintBar] = []
+        grid = build_price_grid([], num_levels)  # 无数据时的退化网格
         if bars:
             try:
-                fp_bars = await asyncio.to_thread(
+                result = await asyncio.to_thread(
                     aggregate_footprint, trades, bars, num_levels
                 )
-            except Exception as e:  # noqa: BLE001
-                log.warning(f"footprint aggregate failed: {e}")
+                fp_bars = list(result.bars)
+                grid = result.grid
+            except Exception:  # noqa: BLE001
+                # 纯函数抛错通常是数据/类型异常：带堆栈便于定位，不能只留一行
+                # warning 让「bars 为空」看起来像「没数据」。
+                log.exception("footprint aggregate failed")
                 degraded.append("aggregate")
 
         return {
@@ -2338,6 +2384,15 @@ class DashboardService:
             "demo": self._settings.okx.demo,
             "available_bars": available,
             "num_levels": num_levels,
+            # 全局统一价格网格：所有 bar 共用，前端据此把「档 index」映射到
+            # 固定 y，同一水平线恒为同一价格，价格趋势才不会被归一化抹平。
+            "price_grid": {
+                # format(...,"f") 定点输出：Decimal 的 str() 对 7.59E+4 这类
+                # 值会给科学计数法，前端 Number() 虽能解析但 tooltip 很难读。
+                "low": format(grid.low, "f"),
+                "step": format(grid.step, "f"),
+                "count": grid.count,
+            },
             "bars": [
                 {
                     "ts": b.ts,
@@ -2346,13 +2401,15 @@ class DashboardService:
                     "low": str(b.low),
                     "close": str(b.close),
                     "vol": str(b.vol),
-                    "poc_price": str(b.poc_price),
+                    "poc_price": format(b.poc_price, "f"),
                     "poc_vol": str(b.poc_vol),
                     "imbalance": str(b.imbalance),
                     "cum_delta": str(b.cum_delta),
                     "levels": [
                         {
-                            "price": str(lv.price),
+                            # 全局档索引（不是 bar 内序号）：前端按它定 y
+                            "index": lv.index,
+                            "price": format(lv.price, "f"),
                             "bid_vol": str(lv.bid_vol),
                             "ask_vol": str(lv.ask_vol),
                             "delta": str(lv.delta),
@@ -2363,6 +2420,13 @@ class DashboardService:
                 }
                 for b in fp_bars[-limit:]
             ],
+            # 三层计数：让前端/排障者一眼看出缺的是 K 线还是逐笔成交，
+            # 而不是面对 300 根全 0 档位猜原因（硬规则 #7）。
+            "counts": {
+                "bars": len(bars),
+                "trades": len(trades),
+                "fp_bars": len(fp_bars),
+            },
             "degraded": degraded,
         }
 
