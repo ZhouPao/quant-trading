@@ -486,6 +486,25 @@ export function FootprintChart({
   const yOfIndex = (index: number) => HEADER_H + (maxIdx - index) * cellH;
   const labelEvery = Math.max(1, Math.ceil(window.length / 14));
 
+  // 默认纵向定位到「最后一根有成交 bar 的 POC」附近。
+  // 为什么需要：147 根可见时价格跨度约 400 档、SVG 高 1268px 而容器只有
+  // 520px，默认停在顶部（最早的高价段）会显示成「左侧几列 + 右侧全空」，
+  // 用户会以为没数据。滚到当前价格区才是打开就想看的那一段。
+  // 只在首次/切换品种周期后执行一次，之后尊重用户手动滚动。
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const autoScrolledRef = useRef(false);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || autoScrolledRef.current || !grid || window.length === 0) return;
+    const last = [...window].reverse().find((b) => b.levels.length > 0);
+    if (!last) return;
+    const idx = Math.floor((Number(last.poc_price) - grid.low) / grid.step);
+    if (!Number.isFinite(idx)) return;
+    const y = HEADER_H + (maxIdx - idx) * cellH;
+    el.scrollTop = Math.max(0, y - el.clientHeight / 2);
+    autoScrolledRef.current = true;
+  }, [window, grid, maxIdx, cellH]);
+
   // POC 连线：价格重心轨迹，是「结合 K 线读趋势」最直观的一条线。
   // 无成交 bar 的 poc_price 会退化成 bar.low（后端约定），连进去会画出一条
   // 假下跌，故按「有成交的连续段」拆成多条 polyline，缺口处断开。
@@ -575,7 +594,7 @@ export function FootprintChart({
         </span>
       </div>
 
-      <div className="chart-box fp-scroll" onWheel={handleWheel}>
+      <div className="chart-box fp-scroll" onWheel={handleWheel} ref={scrollRef}>
         {error ? (
           <div className="chart-empty">接口异常：{error}</div>
         ) : data === null ? (
