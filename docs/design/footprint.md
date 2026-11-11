@@ -51,6 +51,12 @@
   两段从同一点反向出发，互不重叠。
   > 旧实现只有第 2 段：数据一旦断档（停机几天），断档期间的新数据永远补不到，
   > 表现为足迹图一直缺最近几天（实机故障）。
+- **保鲜 vs 补历史的分工（2026-11-11 实机教训）**：supervisor 的 `trades`
+  常驻只带 `--days 1` —— 启动快、每次重启只补最近一天；**历史缺口**（停机
+  数天留下的洞）要单独跑一次 `sync-trades --days N`。
+  为什么不能把 `--days` 设大：`backfill` 每次启动都会从最新往旧翻到 `days`
+  边界，设 5 天意味着每次 supervisor 重启都白扫 5 天（约百万笔、几十分钟）。
+  补历史时若常驻进程在跑，两者写的日期文件不同（历史 vs 当天），互不覆盖。
 - `WSClient.parse_trade(item)` 解析 trades 频道（字段 `instId/tradeId/px/sz/side/ts`），导出 `__all__`
 - `TradeFetcher`：
   - `backfill(inst, days=1)`：从 `latest_trade_id` 起循环 `get_history_trades(after=...)` 翻到 `days` 边界 / 空 / 游标未推进（防死循环）/ 10000 页上限，带进度日志
