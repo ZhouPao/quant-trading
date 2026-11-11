@@ -4091,6 +4091,35 @@ monitor / **trades** / **portfolio** / dashboard。实机验证：
 
 ---
 
+### 8.129 构建产物与足迹接口冒烟守卫（2026-11-11）
+
+足迹图这两轮排查反复踩同一类坑，且都属于「自动化能抓、人工很难发现」的：
+
+1. **改了源码没构建**：本机 `:8080` 挂 `web/dist` 静态包、无 vite dev，改完不
+   `npm run build` 页面完全不变 —— 当时以为数据没同步，实际是旧包。
+2. **部署了旧包**：旧版把任何空态都写成「本地暂无逐笔成交…」，让人一直去补数据。
+3. **数据链路静默断裂**：接口 `200`、`bars` 非空但档位全 0，前端画出一片空白网格，
+   与「渲染坏了」无法区分。
+
+新增 `tests/test_web_build.py` 三条守卫：
+- `test_web_dist_not_stale`：`web/dist/index.html` 的 mtime 必须 ≥ 参与构建的
+  源码（`.ts/.tsx/.css`，**排除 `*.test.ts`**，否则只改测试也会误报）；
+- `test_web_dist_contains_footprint_markers`：dist 的 JS 必须含
+  「足迹数据加载中」「热力模式」「sync-candles」三个**只在新版出现**的标记，
+  防部署旧包；
+- `test_footprint_api_smoke`：dashboard 在跑时真实请求接口，断言 `bars` 非空、
+  至少一个档位有量、`degraded` 不含 `bar/bars/trades/aggregate`；服务未启动则
+  skip，不把环境问题当代码缺陷（超时 20s，冷启动实机 8~12s）。
+
+**故障注入验证**（守卫只有能失败才有意义）：`touch web/src/App.tsx` 后该测试
+立刻红灯并提示「请运行 `cd web && npm run build`」，重新构建后转绿。
+
+**与真 e2e 的取舍**：浏览器级断言（SVG 是否画出热力带）仍靠人工/Playwright；
+放进 pytest 需要起服务 + 浏览器，CI 稳定性差，而上面三条已覆盖本次全部根因。
+`pytest` 全量 **2074 passed / 0 failed**、`ruff` 干净。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）
