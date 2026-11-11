@@ -3846,6 +3846,199 @@ M2-14（订单流足迹图）的第一批：建立全新的「市场逐笔成交
 
 ---
 
+### 8.122 M2-14 足迹图空态误报与轮询竞态修复（2026-11-08）
+
+现象：点击「足迹图」只显示「本地暂无逐笔成交足迹数据…」，反复执行 `sync-trades` 无效。
+排查确认后端与数据均正常（`bars 300` / 37 根有真实买卖量 / `degraded []` / 45.5 万笔逐笔成交），
+根因是**前端**，与数据同步无关。
+
+**根因（`web/src/App.tsx`）**：`/api/footprint` 实机耗时约 6.5s，而 `POLL_MS = 5s`。
+旧轮询每轮递增 `fpSeq` 并让上一轮结果「过期」，请求比轮询慢 ⇒ 每轮结果都被下一轮判为过期丢弃
+⇒ `setFpData` 永不执行 ⇒ `fpData` 恒 `null` ⇒ `data?.bars ?? []` 为空 ⇒ 落进 `len === 0` 分支。
+
+**次要缺陷（`web/src/chart/FootprintChart.tsx`）**：`len === 0` 与 `fpData === null`、
+接口失败、各类 `degraded` 全部共用一个「去同步逐笔成交」文案，且只消费 `degraded.includes("trades")`，
+把缺 K 线 / 聚合失败 / 加载中统统伪装成缺成交；有 K 线但档位全 0 时又画成一片空白网格。
+按硬规则 #7（读取失败必须显式降级、不允许静默渲染成 0）修正。
+
+**改动**：
+- 新增 `web/src/api/footprintLoader.ts` + 从 `api.ts` 统一 re-export：`createPollingLoader`
+  保证「同一时刻最多一个在途请求 + 在途跳过 + 取消后不写状态 + AbortError 静默」，`App.tsx` 改用它。
+- `FootprintChart` 状态判定固定为 `接口异常 → 加载中 → 空态/全 0 → 正常 SVG`；
+  新增 `emptyMessage()` 按 `degraded`（`bar`/`bars`/`aggregate`/`trades`/`no_trades`）分诊给可执行命令；
+  页脚展示完整 `degraded` 与三层 `counts`。
+- 后端 `service.footprint()` 响应补 `counts`（K 线 / 逐笔 / 足迹 bar 三层计数，含非法周期早返回分支）；
+  成交读取成功但为 0 笔时追加 `no_trades`（与读取失败 `trades` 区分）；聚合异常改 `log.exception` 带堆栈；
+  方法补完整 docstring，明确「`bars == []` 绝不代表缺成交」这一口径。
+- `web/src/api.ts` 同步 `counts?` 可选字段（兼容滚动升级中的旧后端）。
+- 顺带修两个既有问题：`npm run typecheck` 的 `tsc -b --noEmit` 与 project reference 冲突（TS6310）；
+  `tests/test_supervisor.py` 两条断言漏了 M2-14 加入的 `trades` 常驻进程。
+
+**验证**：`pytest` 全量 2049 passed / 0 failed；`vitest` 68 passed（新增 12 条：轮询竞态 5 + 空态分诊 7）；
+`ruff` / `tsc -b` / `npm run build` 全过。**关键：`npm run build` 重新生成 `web/dist`**
+（`index-Cfjsaea4.js` → `index-CB4JOW7W.js`）——本机 `:8080` 挂的是静态构建、没有 vite dev，
+不重建则改了源码页面也不会变；此前几轮反复让用户补数据是误判，特此更正。
+dashboard 由 supervisor 重生加载新契约；实机接口 `bars 300` / 37 根有量 / `degraded []`。
+
+**遗留**：接口 6.5s 偏慢（45 万笔逐笔 + 300 根线性分桶），当前靠「在途跳过」避免竞态；
+后续可考虑后端分桶复杂度优化或响应缓存，但已不影响出图。
+
+---
+
+### 8.123 M2-14 批7 足迹图可读性改造（K 线同屏 + 全局价格轴）（2026-11-08）
+
+用户反馈「足迹图很模糊，完全无法结合 K 线看结果，怎么分析趋势」。核对确认是**结构性缺陷**，
+不是数据问题，推翻了详设头部原「二选一切换、不叠加常驻」的决策。
+
+**三个根因**：①`App.tsx` 用 `view === "kline" ? <CandleChart> : <FootprintChart>` 互斥切换，
+切到足迹后 K 线/均线/成交量全部消失；②K 线用 ECharts `dataZoom`、足迹图自有 `count/follow/start`，
+两套缩放完全独立，「同一时间轴」名不副实；③**最致命**——旧 `_aggregate_one_bar` 按每根 bar
+**自身的** high/low 分档，前端又用「bar 内档序号」当 y，同一水平线在不同 bar 代表不同价格，
+价格上行时数字不上移，趋势被归一化抹平。ATAS 真足迹图是全局固定价格网格。
+
+**改动**：
+- **后端** `quant/footprint.py`：新增 `PriceGrid`（low/step/count）与 `FootprintResult`；
+  `FootprintLevel.index` 改为全局档索引；档宽按 1/2/2.5/5×10^k **向下**取整齐值（向上取会把档数
+  压到几十、一根 K 线只占 1~3 档）；成交归属由 O(N×B) 线性扫描改 `bisect` 二分；Span 裁剪守住 400 档上限。
+  `service.py`/`app.py` 响应补 `price_grid` 与档 `index`，价格定点格式化（避免 `7.59E+4`），
+  `num_levels` 语义改为全局档数（默认 60、上限 200）。
+- **前端** `FootprintChart.tsx` 重写：左侧真实价格轴（全局 index → 固定 y）、POC 连线（无成交段断开，
+  避免 `poc_price=low` 画出假下跌）、累计 delta 曲线、价格轴视口聚焦有量档（解决实机截图里
+  「有量档挤在角落、中间大片空白」）；`readGrid`/`levelIndex`/`visibleWindow`/`visiblePriceSpan` 抽为可单测纯函数。
+  `CandleChart.tsx` 接受共享 `zoom`/`hoverTs` 并回写，`barIndexFromPixel` 与足迹图同百分比口径。
+  `App.tsx` 提升共享状态、默认「K线+足迹」同屏，副图带十字光标提示条。`styles.css` 补同屏布局。
+- **滚动升级兼容**：`fetchFootprint` 默认 `num_levels=50`（旧后端上限 50，避免 422）；`price_grid`/`index`
+  在前端为可选字段，老后端无该字段时退化为按 price 反推。
+- **踩坑**：ECharts 多 grid（主图 + VOL/MACD/KDJ）下 `convertFromPixel({xAxisIndex:0}, [x,y])`
+  实测返回 `null`，十字光标完全失效；改用 dataZoom 百分比线性映射，反而与足迹图天然对齐。
+
+**验证**：`pytest` 全量 **2055 passed / 0 failed**、`vitest` **80 passed**、
+`ruff`/`tsc -b`/`npm run build` 全过。实机接口 `bars 300`、`degraded []`、
+`price_grid {low:74400, step:100, count:76}`、261 个有量档，耗时 **6.5s → 4.4s**。
+真实浏览器：默认同屏、价格轴显示递降真实价位、有量档呈**上升阶梯**（77150→77950）、
+POC 块随之抬升；十字光标随 x 单调推进（11-04 14:00 → 11-05 20:00 → 11-07 02:00）；
+滚轮缩放 120 根 → 106 根两图同步。静态产物最终 `index-7ujtinYN.js`，dashboard 由 supervisor 重生。
+
+**遗留**：逐笔只覆盖最近 3 天（37/300 根有量），要看完整 12.5 天需 `sync-trades --days 14`；
+两图共享时间轴/缩放/光标，但价格 y 轴不做像素级对齐（K 线 ECharts 自适应、足迹全局网格）。
+详见 `docs/design/footprint.md` §7。
+
+---
+
+### 8.124 M2-14 批7 二次修正：足迹图信息密度（2026-11-10）
+
+用户反馈「足迹图效果太差、完全没用」。量化诊断后确认**不是数据脏，是信息密度不够**：
+
+| 指标 | 修正前 | 修正后 |
+|---|---|---|
+| 单根 K 线档数 | **5.3 档** | **27 档**（中位） |
+| 档宽 step | 100 美元 | 20 美元 |
+| 全区间档数 | 76 | 436（受 480 上限约束） |
+| 每列宽度 | 固定 66px（120 根 = 7920px，一屏只能看 1/8） | 自适应 22.7px（铺满一屏） |
+| 打开时视野 | 最近 120 根（含 88% 空白列） | **自动聚焦有成交的 39 根** |
+| 数字/色块 | 永远画数字（3px 行高时糊成一团） | 密度自适应：档高<11px 或列宽<44px 切热力色块 |
+
+**根因**：`build_price_grid` 用**整段 300 根的极差**（12.5 天约 7600 美元）算档宽，
+`7600/24 ≈ 317 → nice step 取 100`，而单根 1H 振幅只有 400~500 → 只剩 3~5 档。
+足迹图的价值是看「一根 K 线内部买卖在哪些价位堆积」，5 档等于没有信息。
+
+**改动**：
+- 后端 `footprint.py`：新增 `typical_bar_span()` 取**单根振幅中位数**（抗插针），
+  档宽 = 中位振幅 / `DEFAULT_LEVELS_PER_BAR(24)` 再向下取整齐值；
+  `MAX_GRID_LEVELS` 从 400 改 480（兼顾细节与一屏可读），超限按 2× 放粗；
+  无成交 bar 返回**空 levels**（37/300 有量时省下几千个全 0 档对象），
+  前端按 `bar.low/high` 推导档区间画底色。
+- 契约 `service.py`/`app.py`/`api.ts`：`num_levels` 语义改为**每根 K 线目标档数**，
+  默认 24、范围 4~60（此前曾误解为「全局档数」）。
+- 前端 `FootprintChart.tsx`：横纵双向自适应 ——
+  `barW = clamp(4, 容器宽/可见根数, 66)`、`cellH = clamp(3, 460/档数, 14)`；
+  `showText = cellH≥11 && barW≥44`，否则走**热力模式**（左红卖/右绿买，透明度
+  按该 bar 内最大档量归一）；价格轴改按 `bar.low/high` 并集，与上方 K 线同范围。
+- 前端 `App.tsx`：首次拿到足迹数据时**自动聚焦有成交的连续段**（只一次，之后
+  尊重用户缩放），避免打开先看到几十根空白列。
+
+**验证**：`pytest` 全量 **2057 passed / 0 failed**、`vitest` **80 passed**、
+`ruff`/`tsc -b`/`npm run build` 全过。实机：`price_grid {low:73260, step:20, count:436}`、
+`num_levels=24`、单根档数中位 **27**、有量 37/300；浏览器确认自动聚焦显示 39 根、
+1186 个热力色块、POC 黄线随价格下行（80430→77390）、列宽 22.69px 正好铺满 943px。
+
+**遗留**：逐笔只覆盖 3 天（index 178~214，距末尾还有 85 根无数据），纵向 299 档 →
+950px 需滚动约 1.8 屏；补 `sync-trades --days 14` 后可见区间会自然变长。
+
+---
+
+### 8.125 逐笔成交回补补齐断档（2026-11-10）
+
+排查足迹图「只有 3 天数据」时发现一个**独立的功能缺陷**：`TradeFetcher.backfill`
+只用 `after` 从「本地已存最新」往**旧**翻，所以一旦停机断档，断档期间的新成交
+**永远补不上**。实机数据停在 11-07 00:45，而 K 线已到 11-10 —— 缺的 3 天不是
+"没跑同步"，是跑了也补不回来。
+
+**改动**：
+- `okx/client.py`：显式保留只暴露 `after` 的设计，并在 docstring 说明为什么
+  不用 `before` —— OKX 的 `before` 只返回「比它更新的最新 N 条」，实测一次
+  只拿到 100 条就断，无法连续覆盖断档区间。
+- `storage/trade_storage.py`：新增 `latest_trade_ts()`，用时间戳（而非 trade_id
+  字符串）判断接续点 —— OKX tradeId 长度不一，字符串字典序与数值序不一致
+  （`"999" > "1000"`），用 ts 才可靠。
+- `fetcher/trade_fetcher.py`：`backfill` 拆两段 ——
+  ① `_catch_up`：`after=None` 从交易所最新往旧翻，直到最旧 ts ≤ 本地最新 ts；
+  ② `_backfill_history`：从原 resume_id 往旧翻到 days 边界。两段从同一点反向
+  出发、互不重叠；空页/游标未推进/万页上限三重防死循环。
+- 测试：fake client 支持双向翻页；新增「补断档连续覆盖」（断言 t501/t750/t999
+  都在，不能只拿最新 100 条）与「本地已最新时不产生新增」两条回归。
+
+**验证**：`tests/test_trade_fetcher.py` 6 passed、`test_trade_storage.py` 全过、
+`ruff` 干净。实机 `sync-trades --inst BTC-USDT --days 4`：catch-up 61 页/6092 笔
+接上最新（11-10 23:0x），history 段持续向 11-07 覆盖，数据从 47.9 万笔增长中。
+
+**给运维的结论**：断档后跑一次 `sync-trades` 即可自动补齐，不需要删库重建；
+补断档耗时约 500 笔/秒，缺几天就按几天的量估时间。
+
+---
+
+### 8.126 M6-2 / M6-10 自动运行接线（M6 收官）（2026-11-11）
+
+M6 组合管理最后两条 🟡 都是「功能有、没接进运行链路」，本次补齐后
+**M6 14/14 ✅，总完成度 149/151（98.7%）**，剩余仅 2 条实盘运维。
+
+**M6-2 引擎停用接线**（`engine/live.py`）：
+- `run_all` 在 `read_bindings` 之后、逐绑定评估之前过滤
+  `_portfolio_disabled_units()`，语义严格按 PRD「只停新信号」——
+  不参与平仓/保护性退出（停用不该导致持仓失去止损）。
+- **多组合口径**：某单元只有在「所有出现它的组合里都停用」时才算停用。
+  否则 A 组合停用、B 组合启用会把本该运行的单元误停。
+- **配置损坏 fail-open**：读不到组合配置时返回空集并记 warning。组合层是
+  可选功能，不能因它阻断命令行绑定的正常评估；但不允许静默（硬规则 #7）。
+- `[portfolio] enabled=false` 时直接返回空集，行为与单策略完全一致。
+
+**M6-10 常驻快照生产者**（`cli/__init__.py` + `cli/supervisor.py`）：
+- 新增 `quant portfolio-tick --loop [--interval]`：按
+  `(now // interval + 1) * interval` 对齐 bar 边界，并额外等 5s 让 K 线落盘
+  （K 线由独立进程写，边界瞬间可能未 flush）。`--interval=0` 从 `engine.bar` 推断。
+- **不让进程退出的原因**：`enabled=false` 时若 return，supervisor 会立刻拉起，
+  形成重启风暴；改为每 5 分钟重试，好处是改配置后无需重启 supervisor。
+- 单次 tick 抛错只 `log.exception` 并继续，不能因一次写盘失败让生产者死掉。
+- `supervisor` 常驻清单新增 `portfolio`（第 8 个），`--no-dashboard` 时仍保留。
+
+**测试**：新增 `tests/test_portfolio_auto.py` 9 条（总开关关闭不过滤、单组合停用、
+多组合不误停、配置损坏放行、目录缺失、`_next_tick_delay` 边界不为 0、自定义 settle），
+同步 `test_supervisor.py` 两条进程清单断言。`pytest` 全量 **2068 passed / 0 failed**、
+`ruff` 干净。
+
+**运维落地（本次已完成）**：旧 supervisor（PID 65234，2026-11-02 起）已优雅停止
+（SIGTERM 后 6s 内清理全部子进程、释放 8080），新 supervisor（PID 74189，`PPID=1`
+已脱离会话）接管，**8 个常驻进程全部拉起**：candles / webhook / worker / engine /
+monitor / **trades** / **portfolio** / dashboard。实机验证：
+- `logs/portfolio.log`：`portfolio loop start interval=3600s` +
+  `portfolio disabled, skip tick` —— `[portfolio] enabled=false` 时空转，符合预期；
+- `logs/trades.log` 持续回补，成交笔数 **45.5 万 → 65.4 万**；
+- `/api/footprint` 返回 `200`、`bars 300`、`degraded []`；耗时随成交笔数上升
+  （45 万笔 7.5s → 65 万笔 11.9s），仍靠 `createPollingLoader` 的在途跳过兜住，
+  但首屏偏慢已成为待优化项。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）

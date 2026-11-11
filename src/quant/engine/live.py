@@ -40,6 +40,7 @@ from quant.foundation.logger import get_logger
 from quant.models import Bar
 from quant.monitor.alert_service import AlertEvent, AlertService
 from quant.monitor.alerter import EmailAlerter
+from quant.portfolio.loader import load_portfolios
 from quant.queue.signal_queue import Deduper, SignalQueue
 from quant.risk.circuit_breaker import (
     STATUS_AWAITING_RESUME,
@@ -187,6 +188,36 @@ class LiveSignalEngine:
                 return tick
         return results[0][1]
 
+    def _portfolio_disabled_units(self) -> set[tuple[str, str]]:
+        """返回被组合单元显式停用的 ``(strategy_id, inst_id)`` 集合（M6-2）。
+
+        语义：单元 ``enabled=False`` 时**只停止新信号**，持仓与历史保留；
+        因此这里只用于「评估前过滤」，不参与平仓/保护性退出。
+
+        多组合口径：只有当某单元在**所有**出现它的组合里都被停用时才算停用。
+        否则组合 A 停用、组合 B 启用会把本该运行的单元误停。
+
+        边界：组合配置读不到（文件损坏/权限）时返回空集并记 warning ——
+        组合层是可选功能，不能因它阻断命令行绑定的正常评估；但必须留下
+        日志，避免「配置坏了却静默照常交易」（硬规则 #7）。
+        """
+        if not self._settings.portfolio.enabled:
+            return set()
+        try:
+            configs = load_portfolios(self._settings.portfolio.config_dir)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"portfolio config unreadable, skip unit filter: {e}")
+            return set()
+        all_units: set[tuple[str, str]] = set()
+        enabled_units: set[tuple[str, str]] = set()
+        for config in configs:
+            for unit in config.units:
+                key = (unit.strategy_id, unit.inst_id)
+                all_units.add(key)
+                if unit.enabled:
+                    enabled_units.add(key)
+        return all_units - enabled_units
+
     async def run_all(
         self, now_ms: int | None = None
     ) -> list[tuple[Binding, EngineTick]]:
@@ -198,7 +229,14 @@ class LiveSignalEngine:
             await self._halt(e)
             return []
 
-        enabled = [item for item in bindings if item.enabled]
+        # M6-2：组合单元 enabled=False 时只停新信号，持仓/历史保留。
+        # 过滤发生在 reading bindings 之后、评估之前，因此停用单元不会产生
+        # 新信号，也不会影响已有持仓的止损/保护性退出路径。
+        disabled = self._portfolio_disabled_units()
+        enabled = [
+            item for item in bindings
+            if item.enabled and item.key not in disabled
+        ]
         if not enabled:
             log.debug("no enabled bindings, skip cycle")
             return []

@@ -572,6 +572,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="真正把调仓单提交到 M8 队列（要求 [portfolio] enabled=true）",
     )
     p_pf.add_argument(
+        "--loop",
+        action="store_true",
+        help="常驻模式：按 bar 周期自动写快照（M6-10，由 supervisor 托管）",
+    )
+    p_pf.add_argument(
+        "--interval",
+        type=int,
+        default=0,
+        help="--loop 的周期秒数；0=按 engine.bar 自动推断",
+    )
+    p_pf.add_argument(
         "--config", default="config/config.toml", help="配置文件路径"
     )
 
@@ -780,6 +791,75 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _next_tick_delay(now: float, interval: int, settle: float = 5.0) -> float:
+    """计算距下一个 bar 边界的休眠秒数（含 ``settle`` 落盘余量）。
+
+    参数：now 当前 epoch 秒；interval 周期秒；settle 边界后额外等待。
+    返回：``>= settle`` 的秒数，保证永不为 0（否则会忙循环）。
+
+    为什么对齐边界：快照必须写在「bar 已收盘、K 线已落盘」之后，否则会
+    统计到未收盘 bar 或读不到最新一根。加 settle 是因为 K 线由独立进程写入，
+    边界瞬间可能尚未 flush。
+    """
+    nxt = (now // interval + 1) * interval
+    return max(settle, nxt - now + settle)
+
+
+def _portfolio_loop(args: argparse.Namespace) -> int:
+    """常驻组合快照生产者（M6-10）：每根 bar 收盘后跑一次 portfolio-tick。
+
+    为什么用轮询而非事件驱动：组合快照依赖「最新一根已收盘 bar + 最新权益」，
+    与 engine 的评估节奏一致即可；独立进程能避免把组合层写盘耦合进交易引擎
+    （引擎异常不应影响快照，反之亦然）。
+
+    参数：
+        args.interval: 周期秒数；0 表示按 ``engine.bar`` 推断。
+    边界：
+        - ``[portfolio] enabled=false`` 时不退出，改为每 5 分钟重试 —— 退出会被
+          supervisor 立刻拉起，形成重启风暴；常驻重试才能让改配置后自动生效。
+        - 单次 tick 抛错只记日志并继续，不能因一次写盘失败让生产者死掉。
+        - 对齐到 bar 边界后额外等 5s，给 K 线落盘留余量。
+    """
+    import time as _time
+
+    from quant.footprint import bar_ms as _bar_ms
+    from quant.foundation.config import Settings as _Settings
+    from quant.foundation.logger import get_logger
+
+    log = get_logger("cli.portfolio_loop")
+
+    interval = int(getattr(args, "interval", 0) or 0)
+    if interval <= 0:
+        try:
+            interval = max(60, _bar_ms(_Settings.load(args.config).engine.bar) // 1000)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"cannot infer bar interval, fallback 3600s: {e}")
+            interval = 3600
+    log.info(f"portfolio loop start interval={interval}s")
+
+    try:
+        while True:
+            try:
+                enabled = _Settings.load(args.config).portfolio.enabled
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"load settings failed, retry in 300s: {e}")
+                _time.sleep(300)
+                continue
+            if not enabled:
+                # 组合层关闭：不空转退出（会被 supervisor 重启），低频重试等开关
+                log.debug("portfolio disabled, skip tick")
+                _time.sleep(300)
+                continue
+            try:
+                portfolio_tick_main(args)
+            except Exception:  # noqa: BLE001
+                log.exception("portfolio tick failed")
+            _time.sleep(_next_tick_delay(_time.time(), interval))
+    except KeyboardInterrupt:
+        log.info("portfolio loop stopped by signal")
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 主入口。返回退出码。"""
     parser = build_parser()
@@ -842,6 +922,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "sync-trades":
         return sync_trades_main(args)
     elif args.command == "portfolio-tick":
+        if getattr(args, "loop", False):
+            return _portfolio_loop(args)
         return portfolio_tick_main(args)
     elif args.command == "test-email":
         return test_email_main(args)

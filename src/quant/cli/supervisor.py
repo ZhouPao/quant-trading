@@ -106,6 +106,12 @@ def build_specs(args, python: str | None = None) -> list[ProcessSpec]:
         ProcessSpec("monitor", (py, "-m", "quant", "monitor", "--config", cfg)),
         # M2-14 订单流：逐笔成交回补 + 实时采集（常驻）
         ProcessSpec("trades", (py, "-m", "quant", "sync-trades", "--loop", "--config", cfg)),
+        # M6-10 组合快照生产者：按 bar 周期写 PortfolioSnapshot。
+        # [portfolio] enabled=false 时空转重试（每 5 分钟查一次开关），
+        # 因此配置打开后无需重启 supervisor。
+        ProcessSpec(
+            "portfolio", (py, "-m", "quant", "portfolio-tick", "--loop", "--config", cfg)
+        ),
     ]
     if not args.no_dashboard:
         specs.append(

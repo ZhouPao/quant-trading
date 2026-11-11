@@ -96,8 +96,10 @@ class TestParser:
 class TestBuildSpecs:
     def test_four_processes_by_default(self) -> None:
         specs = build_specs(_args([]), python="/usr/bin/python3")
+        # M2-14 起 trades 常驻；M6-10 起 portfolio 常驻（组合快照生产者）
         assert [s.name for s in specs] == [
-            "candles", "webhook", "worker", "engine", "monitor", "dashboard"
+            "candles", "webhook", "worker", "engine", "monitor", "trades",
+            "portfolio", "dashboard",
         ]
         for spec in specs:
             assert spec.argv[0] == "/usr/bin/python3"
@@ -138,8 +140,10 @@ class TestBuildSpecs:
 
     def test_no_dashboard(self) -> None:
         specs = build_specs(_args(["--no-dashboard"]), python="py")
+        # --no-dashboard 只去掉看板；trades/portfolio 仍常驻
         assert [s.name for s in specs] == [
-            "candles", "webhook", "worker", "engine", "monitor"
+            "candles", "webhook", "worker", "engine", "monitor", "trades",
+            "portfolio",
         ]
 
     def test_config_passed_to_all(self) -> None:
