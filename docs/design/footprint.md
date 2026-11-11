@@ -138,6 +138,12 @@ class FootprintResult:
 - **关键口径 1**：`aggregate_footprint` 对每根 K 线恒定产出 1 个 FootprintBar（无成交时生成全 0 档位），
   故 `bars == []` 只可能是「K 线为空」或「聚合抛错」，**绝不代表缺逐笔成交**。
   前端不得把 `bars == []` 提示成「同步成交」。
+- **结果缓存（2026-11-11）**：`DashboardService` 进程内缓存完整响应，
+  键 =`(inst, bar, num_levels, limit, 最后一根已收盘 bar 的 ts)`。
+  为什么必须缓存：接口要读数十万笔逐笔并聚合（实机 8~12s），而前端每 5s 轮询、
+  1H bar 每 3600s 才新增一根，不缓存等于每轮重算。命中点在 `load_trades` 之前。
+  `ts` 返回前刷新；`degraded` 含错误项时不写缓存（保证可恢复）；容量 8 + TTL 120s。
+  实测冷 8.15s / 热 0.01s。
 - **关键口径 2（批7）**：所有 bar 共用 `price_grid`，`levels[].index` 是全局价格坐标。
   `price = low + step × (index + 0.5)`，前端 y 只由 index 决定 → 同一水平线恒为同一价格。
   档宽用 1/2/2.5/5 × 10^k **向下**取整齐值（向上取会把档数压到几十，一根 K 线只占 1~3 档）。

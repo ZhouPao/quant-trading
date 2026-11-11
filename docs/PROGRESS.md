@@ -4039,6 +4039,40 @@ monitor / **trades** / **portfolio** / dashboard。实机验证：
 
 ---
 
+### 8.127 足迹接口按 bar 结果缓存（2026-11-11）
+
+**问题**：`/api/footprint` 实测 8~12s（随逐笔数据增长，已达 84.9 万笔）。而前端
+每 5s 轮询一次、1H bar 每 3600s 才新增一根 —— **同一根 bar 内每轮都在重读
+数十万笔 parquet 并重算 300 根**，纯浪费，也是首屏慢的主因。
+
+**方案**：`DashboardService` 加进程内结果缓存。
+- 键 = `(inst, bar, num_levels, limit, 最后一根已收盘 bar 的 ts)`，新 bar 出现
+  即自然失效；不需要定时清理，也不会在 bar 中途返回过期数据。
+- 命中发生在 `load_trades` **之前**，省掉的正是最贵的一段。
+- `ts` 返回前刷新为当前时间：缓存不能冻结响应时间戳，否则前端对表会误判
+  「数据不动」。
+- **失败不缓存**：`degraded` 含 `bar`/`bars`/`trades`/`aggregate` 时不写入，
+  保证数据修复后下一次请求就能恢复（硬规则 #7）；`no_trades` 属于稳定状态，
+  允许缓存。
+- 容量上限 8 条 + TTL 120s 兜底（防多品种多周期撑大内存、防 bar ts 异常时
+  永不失效）。淘汰按写入时间最早的先出。
+
+**实测**（同一 dashboard 进程，逐笔 84.9 万笔）：
+| 场景 | 耗时 |
+|---|---|
+| 冷（新 `num_levels=25` 首次） | **8.15s** |
+| 热（同参数第二次） | **0.0099s** |
+| 换 `num_levels=26`（冷） | 8.30s |
+
+即轮询稳态从 8s/次降到约 10ms/次（约 800 倍），只有新 bar 收盘那一次付出
+全量成本。
+
+**测试**：`TestFootprint` 新增 3 条 —— 同 bar 内 `load_trades` 只调一次且 `ts`
+前进；读取失败不写缓存（两次调用都重试）；TTL 置 0 后强制重算。
+`pytest` 全量 **2071 passed / 0 failed**、`ruff` 干净。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）

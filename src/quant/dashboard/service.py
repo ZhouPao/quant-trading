@@ -429,6 +429,14 @@ def _fill_to_dict(fill, now_ms: int) -> dict[str, object]:
     }
 
 
+#: 足迹结果缓存 TTL（秒）。正常失效靠 key 里的「最后一根已收盘 bar ts」，
+#: TTL 只用于兜底：补完逐笔数据后最多等这么久就能看到新结果，且防止
+#: 极端情况下（bar 时间戳异常）缓存永不失效。
+_FP_CACHE_TTL = 120.0
+#: 缓存条目上限：多品种 × 多周期时防止进程内存无界增长。
+_FP_CACHE_MAX = 8
+
+
 class DashboardService:
     """看板只读查询。"""
 
@@ -460,6 +468,11 @@ class DashboardService:
         self._overrides = RiskOverrideService(
             store, redis, key=settings.monitor.risk_overrides_key
         )
+        # 足迹图结果缓存（进程内）。聚合要读数十万笔逐笔并重算 300 根，
+        # 耗时 10s 量级；而前端每 5s 轮询、1H bar 每 3600s 才新增一根，
+        # 同一根 bar 内结果完全相同 —— 不缓存等于每轮都白算一遍。
+        # 键含「最后一根已收盘 bar 的 ts」，新 bar 出现即自然失效。
+        self._fp_cache: dict[tuple[object, ...], tuple[float, dict[str, object]]] = {}
 
     @property
     def settings(self) -> Settings:
@@ -2346,6 +2359,21 @@ class DashboardService:
         if not bars and "bars" not in degraded:
             degraded.append("bars")
 
+        # 缓存命中判定：键含「最后一根已收盘 bar 的 ts」，所以新 bar 出现即失效。
+        # 放在 load_trades 之前 —— 省掉的正是最贵的数十万笔读盘 + 聚合。
+        last_closed = next(
+            (b.ts for b in reversed(bars) if b.confirm),
+            bars[-1].ts if bars else 0,
+        )
+        cache_key = (inst, bar, num_levels, limit, last_closed)
+        hit = self._fp_cache.get(cache_key)
+        if hit is not None:
+            cached_at, payload = hit
+            if time.monotonic() - cached_at <= _FP_CACHE_TTL:
+                # ts 必须刷新：前端用它对表，返回旧时间戳会让人误判数据不动
+                return {**payload, "ts": now}
+            self._fp_cache.pop(cache_key, None)
+
         trades: list[Trade] = []
         trades_failed = False
         try:
@@ -2376,7 +2404,7 @@ class DashboardService:
                 log.exception("footprint aggregate failed")
                 degraded.append("aggregate")
 
-        return {
+        payload: dict[str, object] = {
             "ts": now,
             "inst": inst,
             "bar": bar,
@@ -2429,6 +2457,26 @@ class DashboardService:
             },
             "degraded": degraded,
         }
+        # 只在没有「读取/聚合错误」时缓存：把失败结果存下来会让数据修复后
+        # 仍长时间显示降级，违背硬规则 #7 的「降级必须可恢复」。
+        # no_trades 属于稳定状态（确实没有成交），允许缓存。
+        if not any(item in degraded for item in ("bar", "bars", "trades", "aggregate")):
+            self._fp_cache_put(cache_key, payload)
+        return payload
+
+    def _fp_cache_put(
+        self, key: tuple[object, ...], payload: dict[str, object]
+    ) -> None:
+        """写入足迹缓存；超容量时淘汰最早写入的一条（LRU 近似）。
+
+        参数：key 含 inst/bar/num_levels/limit/最后一根已收盘 bar ts；
+              payload 为完整响应字典。
+        不变量：缓存条目数不超过 ``_FP_CACHE_MAX``，避免多品种多周期把内存撑大。
+        """
+        if len(self._fp_cache) >= _FP_CACHE_MAX:
+            oldest = min(self._fp_cache, key=lambda k: self._fp_cache[k][0])
+            self._fp_cache.pop(oldest, None)
+        self._fp_cache[key] = (time.monotonic(), payload)
 
     # ------------------------------------------------------------------
     # 参数回滚（M3-14）

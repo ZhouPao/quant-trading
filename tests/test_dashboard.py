@@ -2106,6 +2106,91 @@ class TestFootprint:
         assert result["counts"] == {"bars": 2, "trades": 0, "fp_bars": 0}
 
 
+    async def test_footprint_cache_reuses_result_within_same_bar(
+        self, candle_env, monkeypatch
+    ) -> None:
+        """同一根已收盘 bar 内复用缓存。
+
+        回归背景：接口要读数十万笔逐笔并聚合（实机 12s），而前端每 5s 轮询、
+        1H bar 每 3600s 才新增一根。不缓存等于每轮都白算一遍。
+        """
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 5 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(5, start, inst))
+        TradeStorage(settings.storage.data_dir).save_trades(
+            self._trades(start, inst, Decimal("100"))
+        )
+
+        calls = {"n": 0}
+        real = service._trades.load_trades
+
+        def _count(*args, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(service._trades, "load_trades", _count)
+
+        first = await service.footprint(limit=5)
+        second = await service.footprint(limit=5)
+
+        assert calls["n"] == 1, "同一 bar 内第二次应命中缓存"
+        assert first["counts"] == second["counts"]
+        # 缓存不能冻结响应时间戳，否则前端会误判数据不动
+        assert second["ts"] >= first["ts"]
+
+    async def test_footprint_cache_does_not_store_failures(
+        self, candle_env, monkeypatch
+    ) -> None:
+        """读取失败的结果不进缓存：数据修复后下一次请求就能恢复（硬规则 #7）。"""
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 3 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(3, start, inst))
+
+        calls = {"n": 0}
+
+        def _boom(*_args, **_kwargs):
+            calls["n"] += 1
+            raise OSError("parquet broken")
+
+        monkeypatch.setattr(service._trades, "load_trades", _boom)
+
+        first = await service.footprint(limit=3)
+        second = await service.footprint(limit=3)
+
+        assert "trades" in first["degraded"]
+        assert "trades" in second["degraded"]
+        assert calls["n"] == 2, "失败结果不得缓存，否则修复后仍长期显示降级"
+
+    async def test_footprint_cache_expires_after_ttl(
+        self, candle_env, monkeypatch
+    ) -> None:
+        """TTL 兜底：补完逐笔数据后最多等 TTL 就能看到新结果。"""
+        service, _store, settings = candle_env
+        inst = settings.engine.inst
+        start = NOW - 5 * self.HOUR
+        BarStorage(settings.storage.data_dir).save_bars(self._bars(5, start, inst))
+        TradeStorage(settings.storage.data_dir).save_trades(
+            self._trades(start, inst, Decimal("100"))
+        )
+        monkeypatch.setattr("quant.dashboard.service._FP_CACHE_TTL", 0.0)
+
+        calls = {"n": 0}
+        real = service._trades.load_trades
+
+        def _count(*args, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(service._trades, "load_trades", _count)
+
+        await service.footprint(limit=5)
+        await service.footprint(limit=5)
+
+        assert calls["n"] == 2, "TTL 过期后必须重新计算"
+
+
 class TestQualityApi:
     """M2-15 质量接口：响应形状必须与前端类型严格匹配（错形状会 TypeError）。"""
 
