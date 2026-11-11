@@ -5,6 +5,7 @@ import {
   emptyMessage,
   levelIndex,
   longestTradingSegment,
+  nextZoomSpan,
   readGrid,
   visiblePriceSpan,
   visibleWindow,
@@ -223,5 +224,31 @@ describe("longestTradingSegment（自动聚焦最长连续段）", () => {
     ];
     expect(longestTradingSegment(bars)).toEqual({ start: 0, end: 1 });
     expect(longestTradingSegment(bars)).not.toEqual({ start: 0, end: 5 });
+  });
+});
+
+describe("nextZoomSpan（自适应密度的缩放口径）", () => {
+  it("放大按 0.72 收缩、缩小按 1.15 扩张", () => {
+    expect(nextZoomSpan(20, false)).toBeCloseTo(14.4);
+    expect(nextZoomSpan(20, true)).toBeCloseTo(23);
+  });
+
+  it("连续放大能到下限，且不会低于下限", () => {
+    let span = 21; // 63/300 根
+    for (let i = 0; i < 40; i++) span = nextZoomSpan(span, false);
+    expect(span).toBe(1.5);
+  });
+
+  it("放大 7 次即可从 63 根进入数字模式区间（跨度约 2%）", () => {
+    // 21% × 0.72^7 ≈ 2.1% ≈ 6 根；此时价格跨度约 700 美元 / 20 ≈ 35 档，
+    // cellH = 460/35 ≈ 13px ≥ 11，自动切数字模式（实测已确认）。
+    let span = 21;
+    for (let i = 0; i < 7; i++) span = nextZoomSpan(span, false);
+    expect(span).toBeLessThanOrEqual(2.5);
+  });
+
+  it("缩小不超过 100%", () => {
+    expect(nextZoomSpan(90, true)).toBe(100);
+    expect(nextZoomSpan(100, true)).toBe(100);
   });
 });

@@ -212,6 +212,9 @@ export function CandleChart({
       className="chart-canvas"
       ref={boxRef}
       data-hover-ts={hoverTs ?? ""}
+      // 可观测：记录本图实际应用的共享 zoom 与 bar 数，便于排查两图错位
+      data-zoom={zoom ? `${zoom.start.toFixed(1)}~${zoom.end.toFixed(1)}` : "null"}
+      data-bars={tsRef.current.length}
       onMouseMove={handleMouseMove}
       onMouseLeave={() => onHoverTsRef.current(null)}
       style={{ height: 340 + subCount * 160 }}

@@ -252,11 +252,31 @@ export function buildChartOption(input: BuildInput): EChartsOption {
     }
   });
 
+  const zoom = input.zoom ?? defaultZoom(bars.length);
+
+  // 主图 y 轴按**可见窗口**的 K 线极值定范围（上下各留 2%）。切片口径与
+  // CandleChart.barIndexFromPixel / FootprintChart.visibleWindow 完全一致，
+  // 保证「K 线看到的价位」与「足迹图价格轴」对得上。空窗口退化为 [0,1]。
+  const visStart = Math.max(0, Math.floor((zoom.start / 100) * bars.length));
+  const visEnd = Math.min(bars.length, Math.ceil((zoom.end / 100) * bars.length));
+  const visBars = bars.slice(visStart, Math.max(visStart + 1, visEnd));
+  const rawLo = visBars.length ? Math.min(...visBars.map((b) => b.low)) : 0;
+  const rawHi = visBars.length ? Math.max(...visBars.map((b) => b.high)) : 1;
+  const yPad = (rawHi - rawLo) * 0.02 || 1;
+  const priceMin = rawLo - yPad;
+  const priceMax = rawHi + yPad;
+
   const yAxes = grids.map((_, index) => {
     const kind = index === 0 ? "main" : subKinds[index - 1];
     return {
       gridIndex: index,
       scale: index === 0,
+      // 主图 y 轴严格贴合**可见 K 线**（见下方 priceMin/priceMax 的推导）：
+      // 只设 scale:true 时 markLine（历史支撑/压力、持仓成本）会参与范围，
+      // 放大到几根时一条 77000 的压力线会把 74000 的蜡烛挤出视野，整图只剩
+      // 一条横线（实机复现）。ECharts 的 min:'dataMin' 在 dataZoom 过滤后
+      // 不会重算，故这里直接传算好的数值。
+      ...(index === 0 ? { min: priceMin, max: priceMax } : {}),
       axisLine: { show: false },
       axisTick: { show: false },
       splitLine: { lineStyle: { color: COLOR.grid } },
@@ -271,7 +291,6 @@ export function buildChartOption(input: BuildInput): EChartsOption {
     };
   });
 
-  const zoom = input.zoom ?? defaultZoom(bars.length);
 
   return {
     animation: false,
@@ -306,12 +325,17 @@ export function buildChartOption(input: BuildInput): EChartsOption {
         xAxisIndex: allIndexes(grids.length),
         start: zoom.start,
         end: zoom.end,
+        // filterMode=filter：放大后按**可见数据**重算 y 轴范围。
+        // 默认的 'filter' 之外的模式会保留全量 y 轴，缩放到 5 根时
+        // 价格跨度仍按 300 根算（72320~78000），蜡烛被压成一条横线。
+        filterMode: "filter",
       },
       {
         type: "slider",
         xAxisIndex: allIndexes(grids.length),
         start: zoom.start,
         end: zoom.end,
+        filterMode: "filter",
         height: 18,
         bottom: 8,
         borderColor: COLOR.axis,

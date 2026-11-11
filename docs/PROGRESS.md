@@ -4120,6 +4120,46 @@ monitor / **trades** / **portfolio** / dashboard。实机验证：
 
 ---
 
+### 8.130 足迹图「无法结合 K 线」的两个隐藏 bug（2026-11-11）
+
+用户反馈「足迹图效果太差、完全没用、无法结合 K 线分析趋势」。上一轮（8.124）
+已修掉信息密度（单根 5.3 → 24 档），但实测仍不可用，继续排查发现**两个独立缺陷**：
+
+**bug 1（致命）：K 线放大后只剩一条横线**
+
+`options.ts` 主图 y 轴只设了 `scale: true`，而 `markLine`（历史支撑/压力位、
+持仓成本）会**参与 y 轴范围计算**。放大到 8 根时，可见蜡烛在 74000，但一条
+77000 的压力线把 y 轴撑到 76000~77500 —— 蜡烛全部落在可视区外，整张图看起来
+只有一条横线。用户所谓「无法结合 K 线」的直接原因就是**K 线本身是空的**。
+
+试过 `yAxis.min='dataMin'` + `dataZoom.filterMode='filter'`：**无效**，ECharts
+在 dataZoom 过滤后不会重算 dataMin。最终改为在 `buildChartOption` 里按 zoom
+百分比切片，自己算可见 bars 的 `low/high`（上下各留 2%）传给 `yAxis.min/max`；
+切片口径与 `CandleChart.barIndexFromPixel`、`FootprintChart.visibleWindow` 完全
+一致，保证两图价格区间对得上。
+
+**bug 2：「放大看数字」不可达**
+
+缩放下限写死 4%（≈12 根），而数字模式要求 `cellH ≥ 11px`（可见档数 ≤ 41）。
+1H 每根跨约 20 档，12 根 ≈ 75 档 → cellH 只有 6px，**数字模式永远触发不了**
+（实测滚 22 次仍是热力）。改为下限 1.5%、步长 0.87→0.72，7 次滚轮即进入数字
+模式；并把提示文案改为「放大到约 6 根可看精确数字」。
+
+**验证**（实机，逐次派发 wheel 事件）：
+| 检查 | 结果 |
+|---|---|
+| 两图 zoom 同步 | K 线 `data-zoom=74.1~76.6` vs 足迹「显示 8 根」一致 |
+| 两图价格对齐 | K 线 y 轴 76100~76200 vs 足迹轴 75810~76210 ✅ |
+| 默认视图 | 68 根热力带，红绿分布 + 黄色 POC 连线 |
+| 放大 7 次 | 5~8 根，自动切「数字模式」，每档红卖/绿买可读 |
+| 全量 | `pytest` 2074 passed、`vitest` 90 passed、`ruff` 干净 |
+
+**方法论教训**：这轮一开始只怀疑足迹图自身，实际病灶在**上方的 K 线**。
+以后遇到「两图结合不上」，应先用可观测属性（本轮给 `CandleChart` 加了
+`data-zoom` / `data-bars`）核对两侧实际状态，而不是只看被抱怨的那一半。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）

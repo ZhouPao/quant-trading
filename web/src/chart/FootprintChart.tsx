@@ -37,6 +37,27 @@ const HEADER_H = 34; // 顶部累计 delta 曲线区
 const AXIS_H = 16; // 底部时间轴
 const DEFAULT_VISIBLE = 120; // 与 K 线 VISIBLE_BARS 一致
 
+//: 缩放下限（百分比）。1.5% ≈ 300 根里的 4~5 根：自适应密度要「放大到能看
+//: 数字」，而数字模式要求 cellH ≥ 11px（可见档数 ≤ 41）。1H 每根跨度约 20 档，
+//: 若下限停在 4%（12 根 ≈ 75 档）则 cellH 永远够不到阈值，数字模式等于不存在。
+const MIN_ZOOM_SPAN = 1.5;
+//: 每次滚轮的缩放系数。0.72 而非更温和的 0.87：从 63 根放大到能看数字的
+//: 6 根只需 6 次滚轮，而不是 22 次（实测手感差异极大）。
+const ZOOM_IN_FACTOR = 0.72;
+const ZOOM_OUT_FACTOR = 1.15;
+
+/**
+ * 计算下一次缩放后的可见跨度百分比（与 K 线 dataZoom 同口径）。
+ *
+ * 参数：span 当前跨度百分比；zoomOut 是否缩小（滚轮向下）。
+ * 返回：夹在 [MIN_ZOOM_SPAN, 100] 内的新跨度。
+ * 不变量：永不返回 0 或负值，保证至少能看到一根 bar 的一段。
+ */
+export function nextZoomSpan(span: number, zoomOut: boolean): number {
+  const factor = zoomOut ? ZOOM_OUT_FACTOR : ZOOM_IN_FACTOR;
+  return Math.max(MIN_ZOOM_SPAN, Math.min(100, span * factor));
+}
+
 // 自适应密度：档多时压缩行高，低于阈值不画数字改画色块。
 // 用户实测反馈「一屏看 120 根时档位被压缩、数字显示不下」，这与 ATAS 一致：
 // 缩小看分布（热力），放大看精确数值。TARGET_PLOT_H 是期望绘图区高度。
@@ -528,7 +549,7 @@ export function FootprintChart({
       end: 100,
     };
     const span = current.end - current.start;
-    const nextSpan = Math.max(4, Math.min(100, span * (e.deltaY > 0 ? 1.15 : 0.87)));
+    const nextSpan = nextZoomSpan(span, e.deltaY > 0);
     const focus = current.start + span / 2;
     let start = focus - nextSpan / 2;
     let end = focus + nextSpan / 2;
@@ -628,8 +649,8 @@ export function FootprintChart({
         )}
         <span>
           {showText
-            ? "数字模式：左红主动卖 / 右绿主动买（放大后精度更高）"
-            : "热力模式：左红主动卖 / 右绿主动买，颜色越浓量越大；放大可看精确数字"}
+            ? "数字模式：左红主动卖 / 右绿主动买 · 缩小回热力看分布"
+            : "热力模式：左红主动卖 / 右绿主动买，颜色越浓量越大 · 放大到约 6 根可看精确数字"}
         </span>
         <span>POC 黄线为价格重心轨迹</span>
       </div>
