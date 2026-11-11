@@ -31,8 +31,11 @@ import bisect
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
+import numpy as np
+
 from quant.models.bar import Bar
 from quant.models.trade import Trade
+from quant.storage.trade_storage import TradeColumns
 
 # bar_size(大小写归一) -> 毫秒
 _BAR_MS = {
@@ -261,6 +264,21 @@ def aggregate_footprint(
     return FootprintResult(tuple(out), grid)
 
 
+def _empty_bar(bar: Bar, running_cum: Decimal) -> FootprintBar:
+    """无成交 bar：空 levels（POC 落 low、量 0、delta 0）。
+
+    两条聚合实现（Trade 列表版与列式向量版）共用，避免语义漂移。
+    """
+    return FootprintBar(
+        ts=bar.ts, inst_id=bar.inst_id, bar_size=bar.bar_size,
+        open=bar.open, high=bar.high, low=bar.low, close=bar.close,
+        vol=bar.vol, vol_quote=bar.vol_quote,
+        levels=(),
+        poc_price=bar.low, poc_vol=Decimal(0),
+        imbalance=Decimal(0), cum_delta=running_cum,
+    )
+
+
 def _aggregate_one_bar(
     bar: Bar, trades: list[Trade], grid: PriceGrid, running_cum: Decimal
 ) -> FootprintBar:
@@ -271,14 +289,7 @@ def _aggregate_one_bar(
     几千条无意义数据；前端改用 bar.low/high 推导档区间来画底色。
     """
     if not trades:
-        return FootprintBar(
-            ts=bar.ts, inst_id=bar.inst_id, bar_size=bar.bar_size,
-            open=bar.open, high=bar.high, low=bar.low, close=bar.close,
-            vol=bar.vol, vol_quote=bar.vol_quote,
-            levels=(),
-            poc_price=bar.low, poc_vol=Decimal(0),
-            imbalance=Decimal(0), cum_delta=running_cum,
-        )
+        return _empty_bar(bar, running_cum)
 
     first, last = grid.span_of(bar.low, bar.high)
     n = last - first + 1
@@ -334,8 +345,120 @@ def _aggregate_one_bar(
     )
 
 
+def _dec(value: float) -> Decimal:
+    """float 累加结果转 Decimal：先 round(10) 抹掉二进制浮点噪声。"""
+    return Decimal(str(round(float(value), 10)))
+
+
+def aggregate_footprint_fast(
+    columns: TradeColumns,
+    bars: list[Bar],
+    levels_per_bar: int = DEFAULT_LEVELS_PER_BAR,
+) -> FootprintResult:
+    """向量化聚合（列式输入），与 `aggregate_footprint` 结果逐档等价。
+
+    为什么要第二条实现：`aggregate_footprint` 接收 ``list[Trade]``，而构造
+    百万级 Trade 对象本身就要 11s（实机 116 万笔，占接口总耗时 96%，聚合仅
+    0.39s）。本函数直接吃 numpy 列数组，用 ``searchsorted`` 定位 bar、
+    ``floor((px-low)/step)`` 定位档、``bincount`` 二维累加，实机 < 0.1s。
+
+    参数：
+        columns: `TradeColumns`（ts/px/sz/is_buy 四个等长数组）。
+        bars: 本次响应覆盖的 K 线；决定 bar 边界与价格轴上下界。
+        levels_per_bar: 每根 K 线目标档数。
+    返回：`FootprintResult`；无成交时每根 bar 返回空 levels（与纯函数一致）。
+    不变量：
+        - 与 `aggregate_footprint` 对同一批成交必须**逐档相等**，由
+          `tests/test_footprint.py::test_fast_matches_reference` 锁定；
+        - 时间窗与价格窗外的成交一律跳过（与纯函数一致）。
+    已知坑：时间分桶依赖所有 bar 同周期（footprint 按单周期查询，成立）。
+    """
+    if levels_per_bar <= 0:
+        raise ValueError("levels_per_bar must be positive")
+
+    grid = build_price_grid(bars, levels_per_bar)
+    n_bars = len(bars)
+    if n_bars == 0:
+        return FootprintResult((), grid)
+
+    if len(columns) == 0:
+        cum = Decimal(0)
+        out: list[FootprintBar] = []
+        for b in bars:
+            out.append(_empty_bar(b, cum))
+        return FootprintResult(tuple(out), grid)
+
+    bar_ms_v = bar_ms(bars[0].bar_size)
+    starts = np.fromiter((b.ts for b in bars), dtype=np.int64, count=n_bars)
+
+    # 时间分桶：searchsorted 找「起点 <= ts 的最后一根」，再用 bar_ms 校验
+    # 上界（bars 可能有缺口，不能仅靠相邻起点推断归属）。
+    bidx = np.searchsorted(starts, columns.ts, side="right") - 1
+    ok = bidx >= 0
+    bidx_c = np.clip(bidx, 0, n_bars - 1)
+    ok &= columns.ts < starts[bidx_c] + bar_ms_v
+
+    # 价格分桶：与 grid.index_of 同一公式，落在网格外的丢弃
+    pidx = np.floor(
+        (columns.px - float(grid.low)) / float(grid.step)
+    ).astype(np.int64)
+    ok &= (pidx >= 0) & (pidx < grid.count)
+
+    b_sel = bidx_c[ok]
+    p_sel = pidx[ok]
+    weights = columns.sz[ok]
+    is_buy = columns.is_buy[ok]
+    size = n_bars * grid.count
+    key = b_sel * grid.count + p_sel
+
+    ask_flat = np.bincount(key[is_buy], weights=weights[is_buy], minlength=size)
+    bid_flat = np.bincount(key[~is_buy], weights=weights[~is_buy], minlength=size)
+    cnt_flat = np.bincount(key, minlength=size)
+    ask_mat = ask_flat.reshape(n_bars, grid.count)
+    bid_mat = bid_flat.reshape(n_bars, grid.count)
+    cnt_mat = cnt_flat.reshape(n_bars, grid.count)
+
+    out = []
+    cum = Decimal(0)
+    for i, b in enumerate(bars):
+        if not cnt_mat[i].any():
+            out.append(_empty_bar(b, cum))
+            continue
+        first, last = grid.span_of(b.low, b.high)
+        levels_list: list[FootprintLevel] = []
+        for idx_ in range(first, last + 1):
+            bv = _dec(bid_mat[i, idx_])
+            av = _dec(ask_mat[i, idx_])
+            levels_list.append(
+                FootprintLevel(
+                    index=idx_,
+                    price=grid.price_of(idx_),
+                    bid_vol=bv,
+                    ask_vol=av,
+                    delta=av - bv,
+                    total=av + bv,
+                )
+            )
+        levels = tuple(levels_list)
+        poc = max(levels, key=lambda lv: lv.total)
+        net = sum((lv.delta for lv in levels), Decimal(0))
+        cum += net
+        out.append(
+            FootprintBar(
+                ts=b.ts, inst_id=b.inst_id, bar_size=b.bar_size,
+                open=b.open, high=b.high, low=b.low, close=b.close,
+                vol=b.vol, vol_quote=b.vol_quote,
+                levels=levels,
+                poc_price=poc.price, poc_vol=poc.total,
+                imbalance=net, cum_delta=cum,
+            )
+        )
+    return FootprintResult(tuple(out), grid)
+
+
 __all__ = [
     "DEFAULT_LEVELS_PER_BAR", "FootprintBar", "FootprintLevel",
-    "FootprintResult", "PriceGrid", "aggregate_footprint", "bar_ms",
+    "FootprintResult", "PriceGrid", "aggregate_footprint",
+    "aggregate_footprint_fast", "bar_ms",
     "build_price_grid", "typical_bar_span",
 ]

@@ -2096,7 +2096,7 @@ class TestFootprint:
             raise RuntimeError("aggregate exploded")
 
         monkeypatch.setattr(
-            "quant.dashboard.service.aggregate_footprint", _boom
+            "quant.dashboard.service.aggregate_footprint_fast", _boom
         )
 
         result = await service.footprint(limit=2)
@@ -2123,13 +2123,13 @@ class TestFootprint:
         )
 
         calls = {"n": 0}
-        real = service._trades.load_trades
+        real = service._trades.load_trade_columns
 
         def _count(*args, **kwargs):
             calls["n"] += 1
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(service._trades, "load_trades", _count)
+        monkeypatch.setattr(service._trades, "load_trade_columns", _count)
 
         first = await service.footprint(limit=5)
         second = await service.footprint(limit=5)
@@ -2154,7 +2154,7 @@ class TestFootprint:
             calls["n"] += 1
             raise OSError("parquet broken")
 
-        monkeypatch.setattr(service._trades, "load_trades", _boom)
+        monkeypatch.setattr(service._trades, "load_trade_columns", _boom)
 
         first = await service.footprint(limit=3)
         second = await service.footprint(limit=3)
@@ -2177,13 +2177,13 @@ class TestFootprint:
         monkeypatch.setattr("quant.dashboard.service._FP_CACHE_TTL", 0.0)
 
         calls = {"n": 0}
-        real = service._trades.load_trades
+        real = service._trades.load_trade_columns
 
         def _count(*args, **kwargs):
             calls["n"] += 1
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(service._trades, "load_trades", _count)
+        monkeypatch.setattr(service._trades, "load_trade_columns", _count)
 
         await service.footprint(limit=5)
         await service.footprint(limit=5)

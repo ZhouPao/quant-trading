@@ -16,12 +16,14 @@ from decimal import Decimal
 from quant.footprint import (
     DEFAULT_LEVELS_PER_BAR,
     aggregate_footprint,
+    aggregate_footprint_fast,
     bar_ms,
     build_price_grid,
     typical_bar_span,
 )
 from quant.models.bar import Bar
 from quant.models.trade import Trade
+from quant.storage.trade_storage import TradeColumns
 
 
 def _bar(ts: int, o: int = 100, h: int = 110, lo: int = 100, c: int = 105,
@@ -214,3 +216,85 @@ def test_grid_index_of_and_span_of() -> None:
     first, last = grid.span_of(grid.low - grid.step * 5, grid.low + grid.step * 999)
     assert first == 0
     assert last == grid.count - 1
+
+
+def _make_trades() -> list[Trade]:
+    """跨 3 根 1H、多价位、买卖混合；含窗口外与网格外成交。"""
+    base = 1_000_000
+    out = [
+        _trade(base + 1_000, "105", "2", "sell"),
+        _trade(base + 2_000, "105", "3", "buy"),
+        _trade(base + 60_000 + 500, "107", "1.5", "buy"),
+        _trade(base + 60_000 + 900, "103", "4", "sell"),
+        _trade(base + 120_000 + 100, "108", "2.5", "buy"),
+        _trade(base + 120_000 + 200, "104", "1", "sell"),
+        # 窗口外（早于第一根）与价格远超出网格的成交都应被跳过
+        _trade(base - 10_000, "105", "9", "buy"),
+        _trade(base + 1_000, "99999", "9", "buy"),
+    ]
+    return out
+
+
+def test_fast_matches_reference_exactly() -> None:
+    """向量化实现与 Trade 列表实现必须**逐档等价**。
+
+    为什么必须测：`aggregate_footprint_fast` 是为了绕开百万级 Trade 对象
+    构造（11s → 0.16s）而新增的第二条实现，一旦两条路径口径漂移，页面会
+    显示错误成交量且极难发现。本测试同时覆盖：买卖方向、多档、多 bar、
+    窗口外成交、网格外成交、累计 delta。
+    """
+    bars = [
+        _bar(1_000_000, o=104, h=108, lo=102, c=106),
+        _bar(1_060_000, o=106, h=109, lo=103, c=107),
+        _bar(1_120_000, o=107, h=110, lo=102, c=105),
+    ]
+    trades = _make_trades()
+    ref = aggregate_footprint(trades, bars, levels_per_bar=24)
+    fast = aggregate_footprint_fast(
+        TradeColumns.from_trades(trades), bars, levels_per_bar=24
+    )
+
+    assert ref.grid == fast.grid
+    assert len(ref.bars) == len(fast.bars)
+    for a, b in zip(ref.bars, fast.bars, strict=True):
+        assert a.ts == b.ts
+        assert a.poc_price == b.poc_price
+        assert a.poc_vol == b.poc_vol
+        assert a.imbalance == b.imbalance
+        assert a.cum_delta == b.cum_delta
+        assert len(a.levels) == len(b.levels), f"{a.ts} 档数不一致"
+        for la, lb in zip(a.levels, b.levels, strict=True):
+            assert la.index == lb.index
+            assert la.price == lb.price
+            assert la.bid_vol == lb.bid_vol, f"{a.ts}@{la.price} bid"
+            assert la.ask_vol == lb.ask_vol, f"{a.ts}@{la.price} ask"
+            assert la.total == lb.total
+
+
+def test_fast_handles_empty_and_degenerate() -> None:
+    """空成交 / 一字 bar：两版都必须返回空 levels 且不抛错。"""
+    bars = [_bar(1_000_000, o=200, h=200, lo=200, c=200)]
+    ref = aggregate_footprint([], bars, levels_per_bar=10)
+    fast = aggregate_footprint_fast(TradeColumns.empty(), bars, levels_per_bar=10)
+
+    assert ref.bars[0].levels == () and fast.bars[0].levels == ()
+    assert fast.bars[0].poc_vol == Decimal(0)
+    assert fast.bars[0].cum_delta == Decimal(0)
+
+    # 一字线：单档，成交仍能落入
+    one = [_trade(1_000_100, "200", "4", "sell")]
+    fast2 = aggregate_footprint_fast(
+        TradeColumns.from_trades(one), bars, levels_per_bar=10
+    )
+    assert len(fast2.bars[0].levels) == 1
+    assert fast2.bars[0].levels[0].bid_vol == Decimal("4")
+
+
+def test_fast_rejects_non_positive_levels() -> None:
+    """参数校验与纯函数一致：levels_per_bar<=0 抛 ValueError。"""
+    try:
+        aggregate_footprint_fast(TradeColumns.empty(), [_bar(1_000_000)], 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("levels_per_bar<=0 应抛 ValueError")

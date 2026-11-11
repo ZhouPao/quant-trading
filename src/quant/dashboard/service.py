@@ -25,7 +25,7 @@ from quant.execution.dead_letter import DeadLetterService
 from quant.execution.kill_switch import KillSwitch
 from quant.footprint import (
     FootprintBar,
-    aggregate_footprint,
+    aggregate_footprint_fast,
     build_price_grid,
 )
 from quant.foundation.config import Settings, SmtpSettings
@@ -45,7 +45,6 @@ from quant.foundation.heartbeat import (
 from quant.foundation.logger import get_logger
 from quant.foundation.schedule import day_start_ms_utc8
 from quant.models import Bar
-from quant.models.trade import Trade
 from quant.monitor.alert_service import AlertEvent, AlertService
 from quant.monitor.alerter import EmailAlerter
 from quant.okx.ws_client import ws_status_key
@@ -58,7 +57,7 @@ from quant.risk.pnl import round_trip_pnls
 from quant.state.sqlite_store import SQLiteStore
 from quant.storage.bar_storage import BarStorage
 from quant.storage.quality import QualityReporter
-from quant.storage.trade_storage import TradeStorage
+from quant.storage.trade_storage import TradeColumns, TradeStorage
 from quant.storage.validator import DataValidator
 from quant.strategies.loader import load_strategy_class
 from quant.strategies.params import ParamError, coerce_value
@@ -2374,19 +2373,22 @@ class DashboardService:
                 return {**payload, "ts": now}
             self._fp_cache.pop(cache_key, None)
 
-        trades: list[Trade] = []
+        # 列式读取（不构造 Trade 对象）：实测 116 万笔从 11.1s 降到 0.16s，
+        # 是这条接口 14s 首屏的主要优化点；聚合改用向量化实现（见下）。
+        columns = TradeColumns.empty()
         trades_failed = False
         try:
-            trades = await asyncio.to_thread(
-                self._trades.load_trades, inst, since, now
+            columns = await asyncio.to_thread(
+                self._trades.load_trade_columns, inst, since, now
             )
         except Exception as e:  # noqa: BLE001
             log.warning(f"footprint trades read failed: {e}")
             degraded.append("trades")
             trades_failed = True
+        trade_count = len(columns)
         # 「读到 0 笔」与「读取失败」必须分开：前者前端提示同步成交，后者提示
         # 数据损坏。合并成静默空数组会让页面把「缺成交」画成 300 根全 0 档位。
-        if not trades_failed and not trades:
+        if not trades_failed and trade_count == 0:
             degraded.append("no_trades")
 
         fp_bars: list[FootprintBar] = []
@@ -2394,7 +2396,7 @@ class DashboardService:
         if bars:
             try:
                 result = await asyncio.to_thread(
-                    aggregate_footprint, trades, bars, num_levels
+                    aggregate_footprint_fast, columns, bars, num_levels
                 )
                 fp_bars = list(result.bars)
                 grid = result.grid
@@ -2452,7 +2454,7 @@ class DashboardService:
             # 而不是面对 300 根全 0 档位猜原因（硬规则 #7）。
             "counts": {
                 "bars": len(bars),
-                "trades": len(trades),
+                "trades": trade_count,
                 "fp_bars": len(fp_bars),
             },
             "degraded": degraded,

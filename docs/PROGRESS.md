@@ -4166,6 +4166,54 @@ bar 的 POC** 居中（`autoScrolledRef` 保证只做一次，之后尊重手动
 
 ---
 
+### 8.131 足迹接口首屏 14.5s → 0.2s（列式读取 + 向量化聚合）（2026-11-11）
+
+用户反馈「加载太慢」。分段计时先把瓶颈钉死，而不是盲目加缓存：
+
+| 阶段 | 耗时 | 占比 |
+|---|---|---|
+| `load_bars`（300 根） | 0.04s | 0.3% |
+| **`load_trades`（116.5 万笔）** | **11.10s** | **96%** |
+| `aggregate_footprint` | 0.39s | 3% |
+
+**根因**：`TradeStorage.load_trades` 结尾是
+`[self._row_to_trade(row, inst_id) for _, row in df.iterrows()]` ——
+`iterrows()` 是 pandas 最慢的遍历方式，116 万行逐行构造 `Trade` 对象要 11s。
+（34 万行样本实测：`iterrows` 2 万行 0.26s；`to_dict` 0.05s；numpy 列数组
+全量 0.039s。）
+
+**改动**（保留原实现作为参考基线，新增一条快路径）：
+- `storage/trade_storage.py`：新增 `TradeColumns`（ts/px/sz/is_buy 四个
+  numpy 数组）与 `load_trade_columns()`，同样的分区遍历 + 谓词下推，
+  但**不构造 Trade 对象**；`TradeColumns.empty()` 供降级路径使用。
+- `footprint.py`：新增 `aggregate_footprint_fast(columns, bars, n)` ——
+  `searchsorted` 定位 bar、`floor((px-low)/step)` 定位档、`bincount` 做
+  二维累加，O(N) 向量化；抽出 `_empty_bar()` 与纯函数共用，避免语义漂移。
+- `service.py`：改用列式读取 + 向量化聚合；`counts.trades` 取列长度。
+  进程内缓存（8.127）保留，热命中仍 0.0075s。
+
+**不变量（关键）**：两条实现必须**逐档等价**，否则页面会显示错误成交量且
+极难发现。新增 `test_fast_matches_reference_exactly`，覆盖买卖方向、多档、
+多 bar、时间窗外、价格网格外、POC、累计 delta，用 `zip(strict=True)` 断言
+档数一致；另加空成交/一字线/非法参数的边界测试。3 万笔真实数据子集比对：
+**逐档差异 0**。
+
+**精度取舍**：`px`/`sz` 用 float64（足迹是统计展示，float64 的 15~16 位
+有效数字对 75000.5 完全够用），聚合后用 `Decimal(str(round(x, 10)))` 回精确
+十进制；涉及资金的运算仍走 `Trade` 的 Decimal 路径，不受影响。
+
+**实测**：
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| 列式读取 116 万笔 | 11.10s | **0.160s** |
+| 向量化聚合 | 0.39s | **0.036s** |
+| 接口冷启动 | 14.5s | **0.18~0.21s** |
+| 接口热命中（缓存） | 0.0074s | 0.0075s |
+
+`pytest` 全量 **2077 passed / 0 failed**（+3 一致性测试）、`ruff` 干净。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）
