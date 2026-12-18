@@ -4214,6 +4214,41 @@ bar 的 POC** 居中（`autoScrolledRef` 保证只做一次，之后尊重手动
 
 ---
 
+### 8.132 sma_cross 策略真实回测与样本外优化研究（2026-11-19）
+
+**性质**：面向量化入门的策略研究，全部结论基于真实数据与 walk-forward
+样本外验证，非推测。完整报告见
+[2026-11-19-sma-cross-strategy-research.md](2026-11-19-sma-cross-strategy-research.md)，
+图表在 `docs/images/`，原始产物在 `reports/backtest/` 与 `reports/backtest_stop/`。
+
+**数据准备**：补 1H 至 5449 根（4/1~11/14）、4H 至 6289 根（2024~2026 跨牛熊）。
+
+**核心实测**：
+| 项目 | 结果 |
+|---|---|
+| 1H 生产基线单段回测 | -15.5%（22 笔，净胜率 9.09%，回撤 18.33%，夏普 -1.49） |
+| 同期买入持有 | -10.7%（策略跑输躺平；成本归零粗估也仅 -9.3%，择时无超额） |
+| 1H 止损（支撑位） | -5.5%、回撤 5.51%；walk-forward OOS -17.66%→-0.69%，**非过拟合** |
+| 三种改法 OOS | 基线 -17.66% / 加强过滤 -9.81% / **4H +14.63%(夏普+0.53)** |
+| 4H 长历史 walk-forward | OOS +80.97%，但 56 段仅 10 段有交易、13 笔、Top3 占收益 94.7% |
+| 4H 参数敏感性 | 19 组合法参数 12 组夏普为正（参数高原，非过拟合孤峰） |
+| 4H + 止损（反例） | 收益 +80.97%→+4.55%，止损截断大趋势；与 1H 结论相反 |
+
+**结论**：1H 主策略在当前行情无预测力，止损只能止血；唯一被样本外证实
+有效的是**拉长到 4H**（趋势捕捉器：长期空仓 + 遇大行情吃一整波），但
+依赖少数大行情，不足以称稳定盈利，不宜直接实盘。研究全程未改生产配置，
+实验参数跑完均还原。
+
+**概念澄清**：微秒级响应救不了该策略——回测已假设零延迟（下一根开盘成交），
+信号本身是 K 线收盘离散判定，1H 每小时一次，持仓 53 小时，延迟影响差 6 个数量级。
+
+**配套图解**：新增面向量化入门的
+[策略完全详解（图解版）](2026-11-19-sma-cross-strategy-explained.md)，含金叉死叉、
+趋势过滤、SMA/ATR 原理、执行时间线等 7 张图解（`docs/images/`）与 Mermaid 决策流程图，
+由 `reports/backtest/teaching_figures.py` 生成。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）
@@ -4224,4 +4259,6 @@ bar 的 POC** 居中（`autoScrolledRef` 保证只做一次，之后尊重手动
 - [MS4-C 详设：回测与策略](specs/2026-10-30-ms4c-backtest-strategy-design.md)
 - [模拟盘运行手册](reference/RUNBOOK_PAPER_TRADING.md)
 - [M3 模拟盘测试报告](tests/2026-10-24-m3-paper-trading-test-report.md)
+- [sma_cross 策略研究与样本外验证](2026-11-19-sma-cross-strategy-research.md)
+- [sma_cross 策略完全详解（图解版）](2026-11-19-sma-cross-strategy-explained.md)
 - [项目结构说明](PROJECT_STRUCTURE.md)
