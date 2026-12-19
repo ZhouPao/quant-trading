@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import urllib.request
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -36,6 +36,34 @@ _TEST_SUFFIXES = (".test.ts", ".test.tsx")
 
 def _fmt(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+#: 与 doctor.FAIL_AGE_MS 一致：本地 K 线超过 7 天没更新视为采集停滞（环境问题）。
+_STALE_BAR_DAYS = 7
+
+
+def _local_newest_bar_age_days(inst: str, bar: str) -> float | None:
+    """本地最新 K 线距今的天数；无本地数据时返回 None。
+
+    布局与 ``BarStorage`` 一致：``data/candles/{inst_type}/{inst}/{bar}/*.parquet``。
+    只读 parquet 的 ``ts`` 列取最大值，不构造 Bar、不依赖服务，保持测试轻量。
+    """
+    try:
+        import pandas as pd  # 延迟导入：仅冒烟测试走到这里才需要
+    except ImportError:  # pragma: no cover - 项目环境必有 pandas
+        return None
+    newest_ms = 0
+    for path in (_ROOT / "data" / "candles").glob(f"*/{inst}/{bar}/*.parquet"):
+        try:
+            col = pd.read_parquet(path, columns=["ts"])["ts"]
+            if len(col):
+                newest_ms = max(newest_ms, int(col.max()))
+        except Exception:  # noqa: BLE001 - 单个文件损坏不影响其余判断
+            continue
+    if not newest_ms:
+        return None
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    return max(0.0, (now_ms - newest_ms) / 86_400_000)
 
 
 def test_web_dist_not_stale() -> None:
@@ -89,7 +117,11 @@ def test_web_dist_contains_footprint_markers() -> None:
 def test_footprint_api_smoke() -> None:
     """dashboard 在跑时做真实冒烟：有 K 线、有成交、无降级。
 
-    边界：服务未启动（CI / 本地没开）直接 skip，不把环境问题当代码缺陷。
+    边界：
+    - 服务未启动（CI / 本地没开）直接 skip，不把环境问题当代码缺陷。
+    - 接口返回 0 根 K 线时，先看本地数据是否陈旧：采集停滞（如代理欠费、
+      OKX 超时导致连续多日无新 bar）属环境问题，skip 并明确告警；只有
+      本地数据新鲜却仍读不到，才是真 bug，保持 fail（不掩盖缺陷）。
     超时给 20s —— 冷启动首次聚合实机约 8~12s。
     """
     url = f"{_API}/api/footprint?bar=1H&num_levels=24"
@@ -99,9 +131,24 @@ def test_footprint_api_smoke() -> None:
     except Exception:  # noqa: BLE001
         pytest.skip("dashboard 未运行，跳过接口冒烟")
 
-    assert data["bars"], (
-        f"接口返回 0 根：K 线读不到（degraded={data['degraded']}）"
-    )
+    if not data["bars"]:
+        age = _local_newest_bar_age_days(data.get("inst", "BTC-USDT"), data.get("bar", "1H"))
+        if age is None:
+            pytest.skip(
+                f"接口返回 0 根且本地无 K 线数据（degraded={data['degraded']}）；"
+                "属数据未采集的环境问题，跳过冒烟"
+            )
+        if age > _STALE_BAR_DAYS:
+            pytest.skip(
+                f"接口返回 0 根，但本地最新 K 线已 {age:.1f} 天未更新"
+                f"（>{_STALE_BAR_DAYS} 天，degraded={data['degraded']}）；"
+                "采集停滞属环境问题，跳过冒烟——请检查 sync-candles / OKX 连通性。"
+                "若本地数据是新的仍报 0 根，此用例会 fail，不会掩盖真实缺陷"
+            )
+        pytest.fail(
+            f"接口返回 0 根，但本地最新 K 线仅 {age:.1f} 天新（数据新鲜），"
+            f"这是真实缺陷：K 线读取链路有问题（degraded={data['degraded']}）"
+        )
     has_volume = any(
         float(lv["total"]) != 0
         for bar in data["bars"]

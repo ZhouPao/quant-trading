@@ -4249,6 +4249,23 @@ bar 的 POC** 居中（`autoScrolledRef` 保证只做一次，之后尊重手动
 
 ---
 
+### 8.133 足迹冒烟测试区分「数据陈旧」与「真缺陷」（2026-12-19）
+
+**问题**：代理欠费导致 OKX 采集连续 35 天无新 K 线，`test_footprint_api_smoke`
+因接口返回 0 根直接 fail——这是环境（数据停滞），不是代码缺陷，误报红灯。
+
+**修复**（`tests/test_web_build.py`）：接口返回 0 根时不再直接断言失败，先看本地
+最新 K 线距今多久（读 `data/candles/**/*.parquet` 的 `ts`，与 `BarStorage` 布局一致）：
+- 无本地数据 / 数据陈旧（>7 天，与 `doctor.FAIL_AGE_MS` 一致）→ `pytest.skip`
+  并在原因里写明天数、修复提示（检查 sync-candles / OKX 连通性）；
+- 数据新鲜却仍返回 0 根 → `pytest.fail`，**不掩盖真实 K 线读取缺陷**。
+
+**验证**：当前数据 35.1 天未更新 → 明确 skip 并告警；monkeypatch 本地数据为
+「新鲜」时同一用例正确 fail。全量 `pytest` **2076 passed / 1 skipped / 0 failed**，
+`ruff` 干净。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）
