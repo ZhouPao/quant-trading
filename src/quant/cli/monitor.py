@@ -14,6 +14,7 @@ import asyncio
 from redis.asyncio import Redis
 
 from quant.foundation.config import Settings
+from quant.foundation.heartbeat import HEARTBEAT_PREFIX
 from quant.foundation.logger import get_logger, setup_logger
 from quant.monitor.alert_service import AlertService
 from quant.monitor.alerter import EmailAlerter
@@ -32,16 +33,21 @@ async def _run(args, settings: Settings) -> int:
     redis = Redis.from_url(settings.redis.url, decode_responses=True)
     store = SQLiteStore(settings.state.db_path)
     alerter = EmailAlerter(settings.smtp)
-    # engine 状态键带 :{strategy}:{inst} 后缀，与 engine.publish_status 保持一致
+    # engine 状态键带 :{strategy}:{inst} 后缀，与 engine.publish_status 保持一致。
+    # 保留它是为了兼容旧配置/看板；判活已改读全局心跳键（见 monitor.py 的
+    # _check_engine_heartbeat）——多绑定下单个 status 键会随某绑定停更而误报。
     engine_key = (
         f"{settings.engine.status_key}:"
         f"{settings.engine.strategy}:{settings.engine.inst}"
         if settings.engine.enabled
         else ""
     )
+    # 心跳键名与 live.py 里 Heartbeat(redis, "engine", ...) 派生的键一致。
+    engine_hb_key = f"{HEARTBEAT_PREFIX}:engine" if settings.engine.enabled else ""
     monitor_settings = settings.monitor.model_copy(
         update={
             "engine_status_key": engine_key,
+            "engine_heartbeat_key": engine_hb_key,
             "engine_timeout_seconds": settings.engine.status_timeout_seconds,
         }
     )

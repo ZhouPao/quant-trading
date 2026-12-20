@@ -55,6 +55,50 @@ def _connect_redis(settings: Settings, log):
         return None
 
 
+class _FailureLogThrottle:
+    """连续失败日志节流：首次立即报，之后按间隔汇总，恢复时记一条 INFO。
+
+    代理欠费等持续故障下，--loop 每轮每个组合都记一条 error 会迅速淹没日志。
+    本类只聚合日志，不改变同步行为：每轮仍照常尝试，成功立即记「已恢复」。
+    每个 key（inst×bar）独立计数，互不干扰。
+    """
+
+    SUMMARY_INTERVAL_S = 600.0  # 连续失败时每 10 分钟一条汇总
+
+    def __init__(self) -> None:
+        self._failures: dict[str, int] = {}
+        self._first_ts: dict[str, float] = {}
+        self._last_summary: dict[str, float] = {}
+
+    def record(self, key: str, error: Exception, log, now: float | None = None) -> None:
+        """记一次失败（首次立即报，之后按间隔汇总）。"""
+        now = time.monotonic() if now is None else now
+        count = self._failures.get(key, 0) + 1
+        first = self._first_ts.get(key, now)
+        self._failures[key] = count
+        self._first_ts[key] = first
+        if count == 1:
+            log.error(f"sync failed key={key}: {error}")
+            self._last_summary[key] = now
+            return
+        last = self._last_summary.get(key, first)
+        if now - last >= self.SUMMARY_INTERVAL_S:
+            dur = (now - first) / 60
+            log.error(
+                f"sync still failing key={key}: {count} failures over {dur:.0f}min, "
+                f"last: {error}"
+            )
+            self._last_summary[key] = now
+
+    def reset(self, key: str, log) -> None:
+        """成功时调用：若之前连续失败过，记一条恢复 INFO 并清空计数。"""
+        count = self._failures.pop(key, 0)
+        self._first_ts.pop(key, None)
+        self._last_summary.pop(key, None)
+        if count > 0:
+            log.info(f"sync recovered key={key} after {count} failures")
+
+
 def _sync_once(
     fetcher: CandleFetcher,
     insts: list[str],
@@ -64,6 +108,7 @@ def _sync_once(
     reporter=None,
     window_bars: int = 5000,
     first_sync_bars: int = 0,
+    throttle: _FailureLogThrottle | None = None,
 ) -> int:
     """同步一轮（insts × bars），返回净增根数合计。
 
@@ -73,6 +118,7 @@ def _sync_once(
     total = 0
     for bar in bars:
         for inst in insts:
+            key = f"{inst}/{bar}"
             try:
                 total += fetcher.sync(
                     inst,
@@ -81,8 +127,13 @@ def _sync_once(
                     first_sync_bars=first_sync_bars,
                 )
             except Exception as e:  # noqa: BLE001
-                log.error(f"sync failed inst={inst} bar={bar}: {e}")
+                if throttle is not None:
+                    throttle.record(key, e, log)
+                else:
+                    log.error(f"sync failed inst={inst} bar={bar}: {e}")
                 continue
+            if throttle is not None:
+                throttle.reset(key, log)
             if reporter is None:
                 continue
             try:
@@ -155,6 +206,7 @@ def main(args) -> int:
             log.error(f"--loop requires positive interval, got {interval}")
             return 1
         redis_client = _connect_redis(settings, log)
+        throttle = _FailureLogThrottle()
         log.info(
             f"candle sync loop started insts={insts} bars={bars} "
             f"interval={interval}s lookback={lookback}"
@@ -163,7 +215,7 @@ def main(args) -> int:
             started = time.monotonic()
             total = _sync_once(
                 fetcher, insts, bars, lookback, log, reporter, window_bars,
-                first_sync_bars,
+                first_sync_bars, throttle,
             )
             _beat(redis_client, interval, log)
             log.info(f"sync round done insts={insts} bars={bars} new={total}")

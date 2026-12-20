@@ -382,6 +382,10 @@ class OKXClient:
         url = self.BASE_URL + path
 
         last_exc: QuantError | None = None
+        # 网络错误/超时聚合：连续失败时不再逐条刷 warning（3 次重试 = 3 条），
+        # 改为重试耗尽后记一条汇总。不改变重试次数、退避与抛错类型。
+        # 代理不可用等持续故障下，逐条日志会在 --loop 每轮重复，迅速淹没日志。
+        network_errs: list[str] = []
         for attempt in range(self.MAX_RETRIES):
             self._rl.acquire(group)
             ts = self._timestamp()
@@ -397,11 +401,11 @@ class OKXClient:
                 payload = resp.json()
             except httpx.NetworkError as e:
                 last_exc = NetworkError(str(e))
-                self._log.warning(f"network error attempt {attempt + 1}: {e}")
+                network_errs.append(f"network error: {e}")
                 continue
             except httpx.TimeoutException as e:
                 last_exc = NetworkError(f"timeout: {e}")
-                self._log.warning(f"timeout attempt {attempt + 1}: {e}")
+                network_errs.append(f"timeout: {e}")
                 continue
 
             code = str(payload.get("code", ""))
@@ -455,6 +459,13 @@ class OKXClient:
 
         # 重试耗尽
         if last_exc is not None:
+            if network_errs:
+                # 一次汇总代替逐条刷屏；保留最后一次错误内容便于定位。
+                self._log.warning(
+                    f"{method} {path} network failed after "
+                    f"{len(network_errs)}/{self.MAX_RETRIES} attempts: "
+                    f"{network_errs[-1]}"
+                )
             self._record_request(False)
             raise last_exc
         self._record_request(False)

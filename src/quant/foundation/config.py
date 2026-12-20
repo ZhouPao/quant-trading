@@ -312,8 +312,12 @@ class MonitorSettings(BaseModel):
     interval_seconds: int = 60
     worker_heartbeat_key: str = "quant:heartbeat:worker"
     worker_heartbeat_timeout_seconds: int = 120
-    # engine 状态键（含 :{strategy}:{inst} 后缀）；空=不检查 engine 心跳
+    # engine 状态键（含 :{strategy}:{inst} 后缀）；兼容旧配置，心跳检查已改读
+    # engine_heartbeat_key —— 多绑定后单个 status 键会随某个绑定停更，不能判活。
     engine_status_key: str = ""
+    # engine 全局心跳键（由引擎每轮 run() 上报，与绑定无关）；
+    # 空=不检查 engine 心跳（CI / 干净环境不误报），由 CLI 按 engine.enabled 开启
+    engine_heartbeat_key: str = ""
     engine_timeout_seconds: int = 180
     monitor_heartbeat_key: str = "quant:heartbeat:monitor"
     monitor_heartbeat_timeout_seconds: int = 300

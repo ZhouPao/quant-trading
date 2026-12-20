@@ -13,7 +13,7 @@ import hashlib
 import hmac
 import time
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -444,6 +444,21 @@ class TestOKXClientErrorHandling:
         with patch.object(c._client, "get", side_effect=httpx.NetworkError("conn refused")):
             with pytest.raises(NetworkError):
                 c.get("/api/v5/market/candles")
+
+    def test_network_error_log_aggregated_to_one_warning(self):
+        """3 次超时只记 1 条汇总 warning（降噪），不再逐条刷屏。"""
+        c = _make_client_no_sync()
+        fake_log = MagicMock()
+        c._log = fake_log
+        with patch.object(
+            c._client, "get", side_effect=httpx.TimeoutException("read timeout")
+        ):
+            with pytest.raises(NetworkError):
+                c.get("/api/v5/market/candles")
+        warnings = fake_log.warning.call_args_list
+        assert len(warnings) == 1, f"应只记 1 条汇总，实际 {len(warnings)} 条"
+        msg = str(warnings[0])
+        assert "3/3" in msg and "network failed" in msg
 
     def test_unknown_business_code_raises_valueerror(self):
         """非已知业务码应抛 ValueError。"""

@@ -765,8 +765,19 @@ class Monitor:
         return elapsed - interval_ms
 
     async def _check_engine_heartbeat(self, ts: int) -> list[Alert]:
-        """engine 状态键超过阈值未更新即告警（engine 是本地信号源）。"""
-        key = self._settings.engine_status_key
+        """engine 全局心跳超过阈值未更新即告警（engine 是本地信号源）。
+
+        多绑定（MS4-C §4.2）后引擎按「策略×品种」分别写 status 键，单个
+        绑定停更（例如无新 K 线时 waiting_data）会让其 status 键长期不更新，
+        但引擎进程本身仍健康、其它绑定仍在运行。因此判活改用与绑定无关的
+        全局心跳键 ``engine_heartbeat_key``（引擎每轮 run() 都上报），避免
+        盯着一个停更的 status 键误报「状态陈旧」。
+
+        心跳值兼容两种格式：``Heartbeat`` 写的 JSON ``{"ts": ...}`` 与 worker
+        心跳那种纯整数毫秒时间戳。键不存在（含 TTL 过期）仍按「从未上报」
+        告警，语义与旧实现一致。
+        """
+        key = self._settings.engine_heartbeat_key
         if not key:
             return []
         raw = await self._redis.get(key)
@@ -780,8 +791,13 @@ class Monitor:
                 )
             ]
         try:
-            last = int(json.loads(raw)["ts"])
-        except (ValueError, TypeError, KeyError):
+            # 优先按 JSON 心跳解析（Heartbeat.beat 写 {"ts":...}）；
+            # 兼容纯整数毫秒时间戳（与 worker 心跳同格式）。
+            try:
+                last = int(json.loads(raw)["ts"])
+            except (json.JSONDecodeError, TypeError, KeyError):
+                last = int(raw)
+        except (ValueError, TypeError):
             return [
                 Alert(
                     rule="engine_heartbeat",

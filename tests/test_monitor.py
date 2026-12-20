@@ -1160,6 +1160,12 @@ async def test_position_drift_alerts_when_exchange_has_none(
 # =====================================================================
 
 ENGINE_KEY = "quant:engine:status:sma_cross:BTC-USDT"
+ENGINE_HB_KEY = "quant:heartbeat:engine"
+
+
+def _engine_heartbeat(ts: int) -> str:
+    """引擎全局心跳值：与 Heartbeat.beat 写入格式一致（JSON 带 ts/pid）。"""
+    return json.dumps({"ts": ts, "pid": 12345})
 
 
 class RecordingAlerter:
@@ -1186,7 +1192,7 @@ async def test_engine_heartbeat_missing(redis) -> None:
 
     await redis.set("quant:heartbeat:worker", str(int(time.time() * 1000)))
     monitor = _monitor(
-        redis, _balance("10000"), engine_status_key=ENGINE_KEY
+        redis, _balance("10000"), engine_heartbeat_key=ENGINE_HB_KEY
     )
     alerts = await monitor.run_once()
     engine = [a for a in alerts if a.rule == "engine_heartbeat"]
@@ -1199,9 +1205,9 @@ async def test_engine_heartbeat_stale(redis) -> None:
 
     now = int(time.time() * 1000)
     await redis.set("quant:heartbeat:worker", str(now))
-    await redis.set(ENGINE_KEY, _engine_status(now - 600_000))
+    await redis.set(ENGINE_HB_KEY, _engine_heartbeat(now - 600_000))
     monitor = _monitor(
-        redis, _balance("10000"), engine_status_key=ENGINE_KEY
+        redis, _balance("10000"), engine_heartbeat_key=ENGINE_HB_KEY
     )
     alerts = await monitor.run_once()
     engine = [a for a in alerts if a.rule == "engine_heartbeat"]
@@ -1214,9 +1220,32 @@ async def test_engine_heartbeat_fresh(redis) -> None:
 
     now = int(time.time() * 1000)
     await redis.set("quant:heartbeat:worker", str(now))
-    await redis.set(ENGINE_KEY, _engine_status(now))
+    await redis.set(ENGINE_HB_KEY, _engine_heartbeat(now))
     monitor = _monitor(
-        redis, _balance("10000"), engine_status_key=ENGINE_KEY
+        redis, _balance("10000"), engine_heartbeat_key=ENGINE_HB_KEY
+    )
+    alerts = await monitor.run_once()
+    assert not any(a.rule == "engine_heartbeat" for a in alerts)
+
+
+@pytest.mark.asyncio
+async def test_engine_heartbeat_fresh_despite_stale_binding_status(redis) -> None:
+    """核心回归：某绑定 status 键停更但全局心跳新 → 不误报（多绑定场景）。
+
+    复现 2026-12 实测：主绑定 BTC-USDT 因无新 K 线 status 停在 11-28，
+    活跃绑定 BTC-USDT-SWAP 仍在跑，引擎心跳持续更新。旧实现只读主 status
+    键误报「状态陈旧」1680 次；修复后应完全不告警。
+    """
+    import time
+
+    now = int(time.time() * 1000)
+    await redis.set("quant:heartbeat:worker", str(now))
+    # 主绑定 status 键很旧（模拟无新数据的绑定）
+    await redis.set(ENGINE_KEY, _engine_status(now - 3_000_000))
+    # 但全局心跳是新的（引擎进程健康）
+    await redis.set(ENGINE_HB_KEY, _engine_heartbeat(now))
+    monitor = _monitor(
+        redis, _balance("10000"), engine_heartbeat_key=ENGINE_HB_KEY
     )
     alerts = await monitor.run_once()
     assert not any(a.rule == "engine_heartbeat" for a in alerts)
@@ -1227,13 +1256,28 @@ async def test_engine_heartbeat_unparsable(redis) -> None:
     import time
 
     await redis.set("quant:heartbeat:worker", str(int(time.time() * 1000)))
-    await redis.set(ENGINE_KEY, "not-json")
+    await redis.set(ENGINE_HB_KEY, "not-json")
     monitor = _monitor(
-        redis, _balance("10000"), engine_status_key=ENGINE_KEY
+        redis, _balance("10000"), engine_heartbeat_key=ENGINE_HB_KEY
     )
     alerts = await monitor.run_once()
     engine = [a for a in alerts if a.rule == "engine_heartbeat"]
     assert engine and "无法解析" in engine[0].message
+
+
+@pytest.mark.asyncio
+async def test_engine_heartbeat_plain_int_format(redis) -> None:
+    """心跳值兼容纯整数毫秒时间戳（与 worker 心跳同格式）。"""
+    import time
+
+    now = int(time.time() * 1000)
+    await redis.set("quant:heartbeat:worker", str(now))
+    await redis.set(ENGINE_HB_KEY, str(now))
+    monitor = _monitor(
+        redis, _balance("10000"), engine_heartbeat_key=ENGINE_HB_KEY
+    )
+    alerts = await monitor.run_once()
+    assert not any(a.rule == "engine_heartbeat" for a in alerts)
 
 
 @pytest.mark.asyncio
@@ -1282,14 +1326,11 @@ async def test_suspended_round_skips_heartbeat_alerts(redis) -> None:
 
     stale = int(time.time() * 1000) - 1_320_000
     await redis.set("quant:heartbeat:worker", str(stale))
-    await redis.set(
-        "quant:engine:status:sma_cross:BTC-USDT",
-        json.dumps({"ts": stale, "status": "no_signal"}),
-    )
+    await redis.set(ENGINE_HB_KEY, _engine_heartbeat(stale))
     monitor = _monitor(
         redis,
         _balance("10000"),
-        engine_status_key="quant:engine:status",
+        engine_heartbeat_key=ENGINE_HB_KEY,
     )
 
     first = await monitor.run_once()

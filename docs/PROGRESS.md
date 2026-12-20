@@ -4266,6 +4266,44 @@ bar 的 POC** 居中（`autoScrolledRef` 保证只做一次，之后尊重手动
 
 ---
 
+### 8.134 修复多绑定下的引擎心跳误报（2026-12-20）
+
+**问题**：monitor 的 `_check_engine_heartbeat` 只读单个 status 键
+（`quant:engine:status:{strategy}:{inst}`）。多绑定（MS4-C §4.2）后引擎按绑定
+分别写 status 键：主绑定 BTC-USDT 无新 K 线、status 停在 10-28，而活跃绑定
+BTC-USDT-SWAP 仍在跑、引擎心跳持续更新。monitor 盯着旧主键误报「状态陈旧」
+1680 次——引擎其实健康。
+
+**修复**（`monitor.py` + `config.py` + `cli/monitor.py`）：判活改读与绑定无关的
+全局心跳键 `quant:heartbeat:engine`（引擎每轮 run() 上报）；新增配置
+`engine_heartbeat_key`（默认空=不检查，由 CLI 按 `engine.enabled` 开启，
+保持 CI 干净环境不误报）；心跳值兼容 JSON `{"ts":...}` 与纯整数时间戳。
+保留 status 键语义（`engine_status_key` 仍写入，兼容看板/旧配置）。
+
+**验证**：4 个原测试改用心跳键 + 新增 2 个（绑定旧但心跳新不告警、纯整数
+格式兼容）；实机用真实 Redis 验证——心跳 12-20 新、主键 10-28 旧、告警消失。
+全量 `pytest` **2078 passed / 1 skipped**，ruff 干净。
+
+---
+
+### 8.135 日志降噪：网络错误与同步失败聚合（2026-12-20）
+
+**问题**：代理欠费期间 OKX 每轮同步失败刷屏——`candles.log` 累积 6300+ error、
+6.7MB。两个源头：`okx/client.py` 每次网络错误/超时逐条记 3 条 warning；
+`sync_candles.py` 每轮记 1 条 sync failed。真问题被淹没。
+
+**修复**（只聚合日志，不改行为/重试/退避/抛错）：
+- `okx/client.py`：网络错误/超时累积到 `network_errs`，重试耗尽时记 1 条汇总
+  （`network failed after 3/3 attempts: <last error>`），替代逐条 3 条；
+- `sync_candles.py`：新增 `_FailureLogThrottle`——首次失败立即报，连续失败按
+  600s 间隔记汇总，成功记「已恢复」INFO；按 key（inst×bar）独立计数。
+  loop 路径传入节流器，单次同步保持原样。
+
+**验证**：端到端实测 3 次超时 → 1 条汇总；新增节流器 4 测试 + client 聚合 1 测试。
+全量 `pytest` **2083 passed / 1 skipped / 0 failed**，ruff 干净。
+
+---
+
 ## 9. 相关文档
 
 - [PRD v0.6](requirements/2026-10-30-quant-trading-platform-requirements-v0.6.md)（[v0.5 历史版](requirements/2026-10-17-quant-trading-platform-requirements.md)）
